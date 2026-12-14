@@ -219,14 +219,15 @@ pub(crate) fn io_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Compare MAC tags without an early exit, so timing does not reveal a prefix match.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 /// Wrap a socket error with stream context, and name a timeout for what it is.
 /// A read/write timeout surfaces as WouldBlock (EAGAIN) on Unix.
-pub(crate) fn io_err(stream_id: u32, op: &str, e: String) -> String {
-    if e.contains("temporarily unavailable")
-        || e.contains("timed out")
-        || e.contains("os error 11")
-        || e.contains("os error 110")
-    {
+pub(crate) fn io_err(stream_id: u32, op: &str, e: std::io::Error) -> String {
+    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
         format!("stream {stream_id} {op} timed out after {}s (peer stalled or dead)", io_timeout().as_secs())
     } else {
         format!("stream {stream_id} {op}: {e}")
@@ -467,7 +468,7 @@ fn read_handshake(s: &mut TcpStream, streams: usize, psk: Option<&[u8; 32]>) -> 
             Err(e) => return Err(format!("stream-id mac read: {e}")),
         }
         let expect = stream_id_tag(k, id as u32);
-        if tag != expect {
+        if !ct_eq(&tag, &expect) {
             return Err(format!("bad stream-id MAC for id {id}"));
         }
     }

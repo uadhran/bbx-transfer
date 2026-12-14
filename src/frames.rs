@@ -3,7 +3,7 @@
 use crate::{CHUNK, CRYPT_PT};
 use crate::crypto::{aead_decrypt, aead_encrypt};
 use crate::net::io_err;
-use crate::util::{read_at_full, read_u32, write_at_full, write_u32};
+use crate::util::{read_at_full, write_at_full};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -56,11 +56,12 @@ pub(crate) fn send_range(
         if let Some(k) = key {
             let ct = aead_encrypt(k, stream_id, counter, &buf[..want], aad)?;
             counter += 1;
-            write_u32(sock, ct.len() as u32).map_err(|e| io_err(stream_id, "write", e))?;
-            sock.write_all(&ct).map_err(|e| io_err(stream_id, "write", e.to_string()))?;
+            sock.write_all(&(ct.len() as u32).to_le_bytes())
+                .map_err(|e| io_err(stream_id, "write", e))?;
+            sock.write_all(&ct).map_err(|e| io_err(stream_id, "write", e))?;
         } else {
             sock.write_all(&buf[..want])
-                .map_err(|e| io_err(stream_id, "write", e.to_string()))?;
+                .map_err(|e| io_err(stream_id, "write", e))?;
         }
         let n = sent.fetch_add(want as u64, Ordering::Relaxed) + want as u64;
         throttle(rate, n, rate_start);
@@ -94,13 +95,16 @@ pub(crate) fn recv_range(
             return Err(format!("stream {stream_id} aborted (peer stream failed)"));
         }
         if let Some(k) = key {
-            let clen = read_u32(sock).map_err(|e| io_err(stream_id, "read", e))? as usize;
+            let mut lenb = [0u8; 4];
+            sock.read_exact(&mut lenb)
+                .map_err(|e| io_err(stream_id, "read", e))?;
+            let clen = u32::from_le_bytes(lenb) as usize;
             if clen > CRYPT_PT + 16 + 64 {
                 return Err(format!("bad ciphertext len {clen}"));
             }
             let mut ct = vec![0u8; clen];
             sock.read_exact(&mut ct)
-                .map_err(|e| io_err(stream_id, "read", e.to_string()))?;
+                .map_err(|e| io_err(stream_id, "read", e))?;
             let pt = aead_decrypt(k, stream_id, counter, &ct, aad)?;
             counter += 1;
             if pt.len() as u64 > left {
@@ -114,7 +118,7 @@ pub(crate) fn recv_range(
         } else {
             let want = left.min(buf.len() as u64) as usize;
             sock.read_exact(&mut buf[..want])
-                .map_err(|e| io_err(stream_id, "read", e.to_string()))?;
+                .map_err(|e| io_err(stream_id, "read", e))?;
             write_at_full(f, &buf[..want], off)?;
             let n = got.fetch_add(want as u64, Ordering::Relaxed) + want as u64;
             throttle(rate, n, rate_start);

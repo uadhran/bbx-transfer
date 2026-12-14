@@ -25,6 +25,7 @@ Honest split: **shipped**, **open**, **out of scope for now**.
 | **1.1.0** | Session key to the remote agent on stdin (`--key-stdin`), not `BBX_KEY=` in the ssh command; `-V` / `--version` |
 | **1.1.1** | Test-only fix for the key-stdin command-line test; first 1.1.x release with binaries |
 | **1.1.2** | `-r` pull uses each file's size from GNU find; files ≤1 MiB use 1 stream, larger files use `-s`; find without `-printf` warns and uses 1 stream |
+| **1.1.3** | Disk space reserved before data arrives (Linux); `-r` pull warns about skipped symlinks and empty dirs; constant-time stream-id MAC check; timeouts matched by error kind; USAGE recipes default to encrypt + BLAKE3; CI runs clippy and `cargo audit` |
 | **C8 partial** | Windows: `FileExt` cfg only (not full support) |
 
 Protocol: [SPEC.md](SPEC.md).

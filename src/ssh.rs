@@ -22,6 +22,9 @@ pub(crate) const STDERR_RELAY_DRAIN: Duration = Duration::from_millis(200);
 const STDERR_TAIL: usize = 4096;
 const RELAY_POLL_MS: libc::c_int = 50;
 
+/// A started remote agent with its banner: port, session key, resume offset.
+type AgentBanner = (SshAgent, u16, Option<[u8; 32]>, u64);
+
 /// Quote a path/arg for remote `sh` via ssh.
 /// Leading `~/` becomes `"$HOME/..."` so tilde expands (single-quoted `~` does not).
 pub(crate) fn shell_quote(s: &str) -> String {
@@ -352,7 +355,7 @@ pub(crate) fn ssh_start_banner(
     expect_key: bool,
     expect_resume: bool,
     key: Option<&[u8; 32]>,
-) -> Result<(SshAgent, u16, Option<[u8; 32]>, u64), String> {
+) -> Result<AgentBanner, String> {
     let mut agent = ssh_agent(remote, remote_cmd, key, true)?;
     let mut stdout = agent.child.stdout.take().ok_or("ssh stdout")?;
     let mut buf = Vec::new();

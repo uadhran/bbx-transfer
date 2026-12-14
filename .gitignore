@@ -2,3 +2,7 @@
 .playwright-mcp/
 /target
 CODE_REVIEW.md
+BBX_REVIEW.md
+.claude/
+CLAUDE.md
+CLAUDE.local.md
