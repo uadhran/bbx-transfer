@@ -1,6 +1,9 @@
 //! bbx library — multi-stream bulk copy (BBX2).
 //! Split into focused modules; see SPEC.md for the wire protocol.
 
+// Transfer drivers pass many plain settings; a struct for each would add churn, not clarity.
+#![allow(clippy::too_many_arguments)]
+
 use std::time::Duration;
 
 pub mod cli;

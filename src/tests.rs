@@ -15,7 +15,7 @@ use crate::ssh::{
 };
 use crate::tree::{
     dest_path_has_symlink, find_printf_unsupported, is_safe_rel, parse_find_print0,
-    parse_find_printf_sizes, walk_local_files,
+    parse_find_listing, walk_local_files,
 };
 use crate::TREE_SINGLE_STREAM_MAX;
 use crate::util::split_ranges;
@@ -126,14 +126,14 @@ fn parse_find_print0_keeps_spaces_and_newlines() {
 }
 
 #[test]
-fn parse_find_printf_sizes_keeps_names_and_empty() {
+fn parse_find_listing_keeps_names_and_empty() {
     let mut raw = Vec::new();
     raw.extend_from_slice(b"5\0./a b.txt\0");
     raw.extend_from_slice(b"3\0./dir/\tfile.txt\0");
     raw.extend_from_slice(b"4\0./dir/\nfile.txt\0");
     raw.extend_from_slice(b"0\0./empty\0");
     raw.extend_from_slice(b"1\0plain\0");
-    let files = parse_find_printf_sizes(&raw).unwrap();
+    let files = parse_find_listing(&raw).unwrap().files;
     assert_eq!(
         files,
         vec![
@@ -147,18 +147,18 @@ fn parse_find_printf_sizes_keeps_names_and_empty() {
 }
 
 #[test]
-fn parse_find_printf_sizes_malformed_names_the_record() {
-    let err = parse_find_printf_sizes(b"0\0ok\0nope\0bad\0").unwrap_err();
+fn parse_find_listing_malformed_names_the_record() {
+    let err = parse_find_listing(b"0\0ok\0nope\0bad\0").unwrap_err();
     assert!(err.contains("malformed entry 1"), "{err}");
     assert!(err.contains("nope\\0bad"), "{err}");
 
-    let err = parse_find_printf_sizes(b"12\0").unwrap_err();
+    let err = parse_find_listing(b"12\0").unwrap_err();
     assert!(err.contains("malformed entry 0"), "{err}");
     assert!(err.contains("12"), "{err}");
 
     let mut raw = vec![b'9'; 200];
     raw.extend_from_slice(b"\0name\0");
-    let err = parse_find_printf_sizes(&raw).unwrap_err();
+    let err = parse_find_listing(&raw).unwrap_err();
     assert!(err.contains("malformed entry 0"), "{err}");
     assert!(err.contains('…'), "{err}");
     assert!(err.chars().count() < 160, "{err}");
@@ -493,4 +493,13 @@ fn old_remote_key_stdin_is_upgrade_error() {
     let _ = std::fs::remove_dir_all(&dir);
     let err = result.unwrap_err();
     assert_eq!(err, OLD_AGENT_MSG);
+}
+
+#[test]
+fn parse_find_listing_reports_symlinks_and_empty_dirs() {
+    let raw = b"5\0./a\0L\0./link\0D\0./empty\0D\0.\0L\0./d/l2\0";
+    let l = parse_find_listing(raw).unwrap();
+    assert_eq!(l.files, vec![(5, "a".into())]);
+    assert_eq!(l.symlinks, vec!["link".to_string(), "d/l2".to_string()]);
+    assert_eq!(l.empty_dirs, vec!["empty".to_string()]);
 }

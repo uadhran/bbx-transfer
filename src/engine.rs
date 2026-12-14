@@ -135,6 +135,32 @@ pub(crate) fn sink_work_path(out: &str, resume_from: u64) -> Result<(String, boo
 }
 
 /// On failed transfer: delete temp (fresh) or shrink resume dest to trusted prefix.
+/// Reserve disk blocks for the bytes still to come, so a full disk fails here,
+/// before any data arrives, instead of partway through the transfer.
+/// Filesystems without fallocate support skip the check.
+fn reserve_space(file: &File, from: u64, size: u64) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if size > from {
+        use std::os::unix::io::AsRawFd;
+        let r = unsafe {
+            libc::fallocate(file.as_raw_fd(), 0, from as libc::off_t, (size - from) as libc::off_t)
+        };
+        if r != 0 {
+            let e = std::io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) | Some(libc::EINVAL) => {}
+                Some(libc::ENOSPC) => {
+                    return Err(format!("not enough disk space for {} bytes", size - from));
+                }
+                _ => return Err(format!("reserve disk space: {e}")),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, from, size);
+    Ok(())
+}
+
 pub(crate) fn sink_fail_cleanup(work: &str, resume_from: u64, is_temp: bool) {
     if is_temp || resume_from == 0 {
         let _ = std::fs::remove_file(work);
@@ -288,12 +314,10 @@ pub(crate) fn finish_sink(
     };
 
     let have = existing_len(out);
-    if resume_from > 0 {
-        if have < resume_from {
-            return Err(format!(
-                "local file shorter than resume_from ({have} < {resume_from})"
-            ));
-        }
+    if resume_from > 0 && have < resume_from {
+        return Err(format!(
+            "local file shorter than resume_from ({have} < {resume_from})"
+        ));
     }
     let (work_path, is_temp) = sink_work_path(out, resume_from)?;
     let file = OpenOptions::new()
@@ -308,6 +332,7 @@ pub(crate) fn finish_sink(
     file.set_len(size).map_err(|e| e.to_string())?;
 
     let transfer = (|| -> Result<(), String> {
+        reserve_space(&file, resume_from, size)?;
         let remaining = size - resume_from;
         let ranges = split_ranges(remaining, streams)
             .into_iter()

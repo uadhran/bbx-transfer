@@ -1,0 +1,57 @@
+# bbx benchmark configuration.
+# Copy this file OUTSIDE the repo (for example ~/bbx-bench.conf) and edit it there,
+# so host names and paths never get committed. It is sourced by bash.
+
+# Remote host, as user@host. Key-based ssh login must work without a password prompt.
+REMOTE=user@remote-host
+
+# Private key used for the remote. Needed by rclone and mscp, which do not read
+# ssh-agent the way OpenSSH does. Leave empty only if no tool needs it.
+SSH_KEY=$HOME/.ssh/id_ed25519
+
+# Work directories. Both names must contain "bbx-bench"; `clean` refuses anything else.
+# REMOTE_DIR is a plain directory name under the remote user's home.
+REMOTE_DIR=bbx-bench-work
+LOCAL_DIR=$HOME/bbx-bench-work
+
+# Results (CSV, logs, state, summary). Kept by `clean`.
+RESULTS_DIR=$HOME/bbx-bench-results
+
+# Tools. Remove a name from TOOLS to skip it.
+# Names: scp rsync rsyncW mscp bbcp rclone bbx_enc bbx_clear
+TOOLS="scp rsync rsyncW mscp bbcp rclone bbx_enc bbx_clear"
+
+BBX=$HOME/projects/bbx/target/x86_64-unknown-linux-musl/release/bbx
+BBX_REMOTE=/home/user/bin/bbx       # absolute path of bbx on the remote
+MSCP=mscp                              # command name or path
+RCLONE=$HOME/.local/bench-tools/rclone
+BBCP=$HOME/.local/bench-tools/bbcp
+BBCP_REMOTE=/home/user/.local/bench-tools/bbcp   # absolute path of bbcp on the remote
+
+# Only start a new transfer inside this local time window (HH:MM-HH:MM, may wrap midnight).
+# Empty means any time. A transfer already running is allowed to finish.
+WINDOW=20:00-07:00
+
+# Datasets.
+FILE_MIB=512          # phases A and B: one random file of this size
+TREE_FILES=10         # phase C: this many random files ...
+TREE_FILE_MIB=100     # ... of this size each
+
+# Runs per cell, per phase.
+RUNS_A=5
+RUNS_B=3
+RUNS_C=3
+
+# Connection counts for phase B, and for multi-connection tools in phases A and C.
+B_CONNS="1 4 8"
+MULTI_CONNS=8
+
+# Tools used in phase C (directory transfer). bbx_clear is left out by default.
+C_TOOLS="scp rsync mscp bbcp rclone bbx_enc"
+
+# Hard limit for a single transfer, in seconds. A transfer that hits it is recorded as TIMEOUT.
+TRANSFER_TIMEOUT=7200
+
+# Rough link speeds used only by `plan` for its time estimate (MiB/s).
+EST_SINGLE_MIBS=1.0
+EST_MULTI_MIBS=4.0

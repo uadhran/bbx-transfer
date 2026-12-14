@@ -1,6 +1,6 @@
 # bbx — simple commands
 
-**Rule:** same **0.8.0+** binary on both machines (encrypt wire changed). Use **musl** build for remotes.
+**Rule:** same bbx version on both machines (check with `bbx -V`). Use **musl** build for remotes.
 
 ```bash
 # once per shell (point at your local build or install path)
@@ -23,7 +23,7 @@ export BBX_REMOTE=/path/to/bbx
 ## Push (local → remote)
 
 ```bash
-$BBX cp -s 8 -P 1 -C -E \
+$BBX cp -s 8 -P 1 \
   /local/path/file \
   user@host:/remote/path/file
 ```
@@ -31,7 +31,7 @@ $BBX cp -s 8 -P 1 -C -E \
 ## Pull (remote → local)
 
 ```bash
-$BBX cp -s 8 -P 1 -C -E \
+$BBX cp -s 8 -P 1 \
   user@host:/remote/path/file \
   /local/path/file
 ```
@@ -44,8 +44,7 @@ $BBX cp -s 8 -P 1 -C -E \
 |------|---------|
 | `-s 8` | 8 streams (good default) |
 | `-P 1` | progress every 1s |
-| `-C -E` | no hash / no encrypt (fast on trusted LAN; non-loopback needs `BBX_ALLOW_CLEAR=1`) |
-| *(omit -C -E)* | encrypt + BLAKE3 (default for `cp`) |
+| *(default)* | encrypt + BLAKE3 check (keep this) |
 | `-A` | resume partial dest |
 | `-r` | whole directory (slow if many tiny files) |
 | `-Z 50000-50063` | firewall port range |
@@ -62,14 +61,27 @@ RDIR=/remote/data
 LDIR=/local/data
 
 # pull one file
-$BBX cp -s 8 -P 1 -C -E \
+$BBX cp -s 8 -P 1 \
   "$HOST:$RDIR/example.csv.zst" \
   "$LDIR/example.csv.zst"
 
 # push one file
-$BBX cp -s 8 -P 1 -C -E \
+$BBX cp -s 8 -P 1 \
   "$LDIR/example.clean.csv" \
   "$HOST:$RDIR/example.clean.csv"
+```
+
+---
+
+## Trusted LAN only: no hash, no encryption
+
+`-C -E` turns off both the BLAKE3 check and encryption. The data then has no
+authentication either: anyone who can reach the port can feed or read the
+file. Use it only on a network you trust. Off loopback it also needs
+`BBX_ALLOW_CLEAR=1`:
+
+```bash
+BBX_ALLOW_CLEAR=1 $BBX cp -s 8 -P 1 -C -E /local/file user@host:/remote/file
 ```
 
 ---
@@ -81,12 +93,12 @@ alias bbx='/path/to/bbx'   # local binary
 export BBX_REMOTE=/path/to/bbx   # remote binary path
 ```
 
-Then: `bbx cp -s 8 -P 1 -C -E local user@host:remote`
+Then: `bbx cp -s 8 -P 1 local user@host:remote`
 
 ---
 
 ## Don’t
 
-- Mix **0.7** and **0.8** encrypt peers (wire break)  
+- Mix different bbx versions on the two ends  
 - Use `-r` for thousands of tiny files → use **rsync**  
 - Put only a directory as dest for a single file → use **full file path**  

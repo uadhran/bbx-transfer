@@ -44,6 +44,17 @@ pub(crate) fn warn_skipped_symlinks(skipped: &[String]) {
     }
 }
 
+/// `-r` copies files only; an empty directory is not created at the destination.
+pub(crate) fn warn_skipped_empty_dirs(skipped: &[String]) {
+    if !skipped.is_empty() {
+        eprintln!(
+            "bbx: warning: skipped {} empty director{} under source (-r copies files only)",
+            skipped.len(),
+            if skipped.len() == 1 { "y" } else { "ies" }
+        );
+    }
+}
+
 pub(crate) fn walk_local_rec(
     base: &std::path::Path,
     dir: &std::path::Path,
@@ -114,24 +125,44 @@ fn malformed_listing(index: usize, raw: &[u8]) -> String {
     )
 }
 
-/// Parse GNU `find -printf '%s\0%p\0'` into `(size, relative path)`.
+/// Remote tree listing: sized files, plus what `-r` skips so the user is warned.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct RemoteListing {
+    pub(crate) files: Vec<(u64, String)>,
+    pub(crate) symlinks: Vec<String>,
+    pub(crate) empty_dirs: Vec<String>,
+}
+
+/// Parse GNU `find -printf '%s\0%p\0'` into `(size, relative path)`. A size
+/// field of `L` marks a symlink and `D` an empty directory (see
+/// `remote_list_files`); both are skipped by `-r` and only reported.
 /// A bad record fails the listing; the error includes its index and a short copy.
-pub(crate) fn parse_find_printf_sizes(stdout: &[u8]) -> Result<Vec<(u64, String)>, String> {
+pub(crate) fn parse_find_listing(stdout: &[u8]) -> Result<RemoteListing, String> {
+    let mut listing = RemoteListing::default();
     if stdout.is_empty() {
-        return Ok(Vec::new());
+        return Ok(listing);
     }
     let mut parts: Vec<&[u8]> = stdout.split(|&b| b == 0).collect();
     if parts.last().is_some_and(|p| p.is_empty()) {
         parts.pop();
     }
-    if parts.len() % 2 != 0 {
+    if !parts.len().is_multiple_of(2) {
         let idx = parts.len() / 2;
         return Err(malformed_listing(idx, parts[parts.len() - 1]));
     }
-    let mut files = Vec::with_capacity(parts.len() / 2);
     for (idx, pair) in parts.chunks(2).enumerate() {
         let size_b = pair[0];
         let path_b = pair[1];
+        if size_b == b"L" || size_b == b"D" {
+            let rel = String::from_utf8_lossy(path_b);
+            let rel = rel.strip_prefix("./").unwrap_or(&rel);
+            if rel.is_empty() || rel == "." {
+                continue; // the root itself (an empty source dir)
+            }
+            let list = if size_b == b"L" { &mut listing.symlinks } else { &mut listing.empty_dirs };
+            list.push(rel.to_string());
+            continue;
+        }
         let len = std::str::from_utf8(size_b)
             .ok()
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
@@ -154,10 +185,10 @@ pub(crate) fn parse_find_printf_sizes(stdout: &[u8]) -> Result<Vec<(u64, String)
             raw.extend_from_slice(path_b);
             return Err(malformed_listing(idx, &raw));
         }
-        files.push((len, rel));
+        listing.files.push((len, rel));
     }
-    files.sort_by(|a, b| a.1.cmp(&b.1));
-    Ok(files)
+    listing.files.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(listing)
 }
 
 /// Unsupported `-printf`: find failed, wrote nothing, and named the option.
@@ -193,14 +224,21 @@ pub(crate) fn remote_list_files(
     rpath: &str,
 ) -> Result<Vec<(Option<u64>, String)>, String> {
     let quoted = shell_quote(rpath);
-    // Single quotes so the remote shell leaves `\0` for GNU find.
+    // Single quotes so the remote shell leaves `\0` for GNU find. Symlinks and
+    // empty dirs are listed with an `L`/`D` size marker only to warn about them.
     let out = ssh_find(
         remote,
-        &format!("cd {quoted} && find . -type f -printf '%s\\0%p\\0'"),
+        &format!(
+            "cd {quoted} && find . \\( -type f -printf '%s\\0%p\\0' \\) \
+             -o \\( -type l -printf 'L\\0%p\\0' \\) \
+             -o \\( -type d -empty -printf 'D\\0%p\\0' \\)"
+        ),
     )?;
     if out.status.success() {
-        return parse_find_printf_sizes(&out.stdout)
-            .map(|v| v.into_iter().map(|(n, p)| (Some(n), p)).collect());
+        let listing = parse_find_listing(&out.stdout)?;
+        warn_skipped_symlinks(&listing.symlinks);
+        warn_skipped_empty_dirs(&listing.empty_dirs);
+        return Ok(listing.files.into_iter().map(|(n, p)| (Some(n), p)).collect());
     }
     if find_printf_unsupported(out.status.success(), &out.stdout, &out.stderr) {
         eprintln!("bbx: warning: remote find has no -printf; using 1 stream per file");

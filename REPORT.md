@@ -222,7 +222,7 @@ export BBX_REMOTE=/path/to/bbx
 | Console log | `bench/results/console_20260729T144307Z.log` |
 | Harness | `bench/run_full_bench.sh` (**local only**, not in public git — host-specific) |
 
-Public product docs: [README.md](README.md), [SPEC.md](SPEC.md), release [v0.6.0](https://github.com/uadhran/bbx-transfer/releases/tag/v0.6.0).
+Public product docs: [README.md](README.md), [SPEC.md](SPEC.md), [releases](https://github.com/uadhran/bbx-transfer/releases). These results were measured with v0.6.0; the current harness is [benchmark/](benchmark/README.md).
 
 ---
 
