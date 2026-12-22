@@ -1,535 +1,612 @@
-//! In-crate unit tests for internal helpers.
-use std::io::Write;
+//! In-crate tests: handshake, records, hostile peers, and internal helpers.
+use crate::cli::{parse_flags, parse_key, parse_port_range};
+use crate::commands::{is_remote_spec, split_host_path};
+use crate::dest::{components, is_partial_name, partial_name, Dest};
+use crate::link::*;
+use crate::msg::{self, printable, Enc};
+use crate::net::*;
+use crate::progress::{json_str, Report};
+use crate::sink::{run_sink, SinkOpts};
+use crate::source::{list, run_source, SourceOpts};
+use crate::ssh::*;
+use crate::{CHUNK, DATA_LEN, MAGIC, MAX_BODY};
+use std::ffi::CString;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use crate::cli::{parse_key, parse_port_range};
-use crate::commands::{is_remote_spec, split_host_path, streams_for_len};
-use crate::crypto::{aead_decrypt, aead_encrypt, derive_aead_key, frame_aad, gen_key, hex, stream_id_tag};
-use crate::engine::{finish_sink, sink_work_path};
-use crate::net::{
-    accept_streams, bind_ephemeral, cleartext_allowed, ensure_local_peer_default, peer_allowlist,
-    split_listen_spec, validate_advertise,
-};
-use crate::ssh::{
-    feed_stderr_scan, finish_agent, release_relay, relay_stderr, ssh_spawn, SshAgent,
-    OLD_AGENT_MARK, OLD_AGENT_MSG, STDERR_RELAY_DRAIN,
-};
-use crate::tree::{
-    dest_path_has_symlink, find_printf_unsupported, is_safe_rel, parse_find_print0,
-    parse_find_listing, walk_local_files,
-};
-use crate::TREE_SINGLE_STREAM_MAX;
-use crate::util::split_ranges;
+const KEY: [u8; 32] = [7; 32];
+const HELLO: Hello = Hello { streams: 2, crypt: true, dialer_is_source: true };
 
+fn socks() -> (TcpStream, TcpStream) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    (a, l.accept().unwrap().0)
+}
 
-#[test]
-fn ranges_cover_file() {
-    let r = split_ranges(100, 3);
-    assert_eq!(r.iter().map(|(a, b)| b - a).sum::<u64>(), 100);
+type Dialed = Result<(Conn, [u8; 32]), Fail>;
+type Accepted = Result<(Conn, usize, [u8; 32]), Fail>;
+
+fn shake(
+    dial: (Hello, u32, [u8; 32]),
+    accept: (Hello, [u8; 32]),
+) -> (Dialed, Accepted) {
+    let (a, b) = socks();
+    let t = thread::spawn(move || handshake_accept(b, accept.0, &accept.1, &[2; 32]));
+    let d = handshake_dial(a, dial.1, dial.0, &dial.2, &[1; 32]);
+    (d, t.join().unwrap())
+}
+
+/// `n` connected streams: (dialer side, accepter side).
+fn conns(n: usize, crypt: bool) -> (Vec<Conn>, Vec<Conn>) {
+    let h = Hello { streams: n, crypt, dialer_is_source: true };
+    (0..n)
+        .map(|i| {
+            let (d, a) = shake((h, i as u32, KEY), (h, KEY));
+            (d.unwrap().0, a.unwrap().0)
+        })
+        .unzip()
 }
 
 #[test]
-fn key_roundtrip() {
-    let k = gen_key();
-    let h = hex(&k);
-    assert_eq!(parse_key(&h).unwrap(), k);
+fn handshake_agrees_on_session_and_id() {
+    let (d, a) = shake((HELLO, 1, KEY), (HELLO, KEY));
+    assert_eq!(d.unwrap().1, [2; 32]);
+    let (_, id, dialer) = a.unwrap();
+    assert_eq!((id, dialer), (1, [1; 32]));
 }
 
 #[test]
-fn derive_aead_unique_per_salt() {
-    let psk = [0x42u8; 32];
-    let s1 = [1u8; 32];
-    let s2 = [2u8; 32];
-    let a = derive_aead_key(&psk, &s1);
-    let b = derive_aead_key(&psk, &s2);
-    let a2 = derive_aead_key(&psk, &s1);
-    assert_ne!(a, b, "different salts must yield different AEAD keys");
-    assert_eq!(a, a2, "same psk+salt must be deterministic");
-    assert_ne!(a, psk, "derived key must not equal raw PSK");
+fn handshake_refuses_mismatches() {
+    let cases = [
+        (HELLO, 0, [8; 32], "", "wrong key"),
+        (Hello { crypt: false, ..HELLO }, 0, KEY, "refused the handshake", "encryption mismatch"),
+        (Hello { dialer_is_source: false, ..HELLO }, 0, KEY, "refused", "same role"),
+        (Hello { streams: 3, ..HELLO }, 0, KEY, "refused", "stream count mismatch"),
+        (HELLO, 2, KEY, "refused", "bad stream id"),
+    ];
+    for (h, id, key, dial_says, accept_says) in cases {
+        let (d, a) = shake((h, id, key), (HELLO, KEY));
+        let (d, a) = (d.unwrap_err(), a.unwrap_err());
+        assert!(d.msg.contains(dial_says), "{}", d.msg);
+        assert!(a.msg.contains(accept_says), "{}", a.msg);
+        if key != KEY {
+            assert_eq!(d.msg, "wrong session key");
+        }
+        assert!(!d.retryable(), "{}", d.msg);
+    }
 }
 
 #[test]
-fn stream_id_mac_binds_psk() {
-    let psk = [7u8; 32];
-    let t0 = stream_id_tag(&psk, 0);
-    let t1 = stream_id_tag(&psk, 1);
-    let t0b = stream_id_tag(&psk, 0);
-    assert_ne!(t0, t1);
-    assert_eq!(t0, t0b);
-    let other = stream_id_tag(&[8u8; 32], 0);
-    assert_ne!(t0, other);
+fn a_recorded_handshake_cannot_be_replayed() {
+    // Record everything an honest dialer sends.
+    let (a, b) = socks();
+    let (mut to_accepter, accepter) = socks();
+    let t = thread::spawn(move || handshake_accept(accepter, HELLO, &KEY, &[2; 32]));
+    let d = thread::spawn(move || handshake_dial(a, 0, HELLO, &KEY, &[1; 32]));
+    let mut b = b;
+    let mut sent = vec![0u8; 80];
+    b.read_exact(&mut sent).unwrap();
+    to_accepter.write_all(&sent).unwrap();
+    let mut reply = [0u8; 100];
+    to_accepter.read_exact(&mut reply).unwrap();
+    b.write_all(&reply).unwrap();
+    let mut proof = [0u8; 32];
+    b.read_exact(&mut proof).unwrap();
+    to_accepter.write_all(&proof).unwrap();
+    assert!(d.join().unwrap().is_ok() && t.join().unwrap().is_ok(), "the relayed original works");
+
+    let (mut again, accepter) = socks();
+    let t = thread::spawn(move || handshake_accept(accepter, HELLO, &KEY, &[2; 32]));
+    again.write_all(&sent).unwrap();
+    again.write_all(&proof).unwrap();
+    assert_eq!(t.join().unwrap().unwrap_err().msg, "wrong session key");
 }
 
 #[test]
-fn aead_aad_mismatch_fails() {
-    let k = derive_aead_key(&[1u8; 32], &[2u8; 32]);
-    let aad_ok = frame_aad(2, 100, 4, 0, &[2u8; 32]);
-    let aad_bad = frame_aad(2, 101, 4, 0, &[2u8; 32]);
-    let ct = aead_encrypt(&k, 0, 0, b"hello", &aad_ok).unwrap();
-    assert!(aead_decrypt(&k, 0, 0, &ct, &aad_ok).is_ok());
-    assert!(aead_decrypt(&k, 0, 0, &ct, &aad_bad).is_err());
+fn a_1x_peer_is_named() {
+    let (mut old, b) = socks();
+    old.write_all(&3u32.to_le_bytes()).unwrap();
+    let e = handshake_accept(b, HELLO, &KEY, &[2; 32]).unwrap_err();
+    assert!(e.msg.contains("1.x"), "{}", e.msg);
+
+    // A 1.x listener reads four bytes, finds a bad stream id, and hangs up.
+    let (a, mut old) = socks();
+    let t = thread::spawn(move || {
+        let mut b = [0u8; 4];
+        old.read_exact(&mut b).unwrap();
+        assert_eq!(&b, MAGIC);
+    });
+    let e = handshake_dial(a, 0, HELLO, &KEY, &[1; 32]).unwrap_err();
+    assert!(e.msg.contains("1.x"), "{}", e.msg);
+    t.join().unwrap();
 }
 
 #[test]
-fn cleartext_loopback_ok() {
-    assert!(cleartext_allowed("127.0.0.1:9").is_ok());
-    assert!(cleartext_allowed("127.0.0.1").is_ok());
+fn streams_of_two_sessions_do_not_mix() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let t = thread::spawn(move || accept_streams(&l, 65536, "sink", HELLO, &KEY, None));
+    let dial = |id, session: [u8; 32]| {
+        handshake_dial(TcpStream::connect(addr).unwrap(), id, HELLO, &KEY, &session)
+    };
+    let _first = dial(0, [1; 32]).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let _other = dial(1, [9; 32]).unwrap();
+    let _dup = dial(0, [1; 32]).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let _second = dial(1, [1; 32]).unwrap();
+    assert_eq!(t.join().unwrap().unwrap().len(), 2);
+}
+
+/// Accepted sockets inherit the listener's short poll timeout; it must not apply to peers.
+#[test]
+fn a_slow_link_can_finish_the_handshake() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let h = Hello { streams: 1, ..HELLO };
+    let t = thread::spawn(move || accept_streams(&l, 65536, "sink", h, &KEY, None));
+    // The timeout is inherited when the connection is made, so let the accept loop set it first.
+    thread::sleep(Duration::from_millis(200));
+    let s = TcpStream::connect(addr).unwrap();
+    thread::sleep(Duration::from_millis(600));
+    let (_c, _) = handshake_dial(s, 0, h, &KEY, &[1; 32]).unwrap();
+    assert_eq!(t.join().unwrap().unwrap().len(), 1);
 }
 
 #[test]
-fn advertise_rejects_metachar() {
-    assert!(validate_advertise("10.0.0.1").is_ok());
-    assert!(validate_advertise("host.example").is_ok());
-    assert!(validate_advertise("evil;rm -rf").is_err());
-    assert!(validate_advertise("a b").is_err());
-    assert!(validate_advertise("").is_err());
+fn accept_stops_when_the_dialer_leaves() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || tx.send(accept_streams(&l, 65536, "sink", HELLO, &KEY, None)));
+    let s = TcpStream::connect(addr).unwrap();
+    drop(handshake_dial(s, 0, HELLO, &KEY, &[1; 32]).unwrap());
+    let f = rx.recv_timeout(Duration::from_secs(5)).expect("still waiting").unwrap_err();
+    assert!(f.retryable() && f.msg.contains("peer left"), "{}", f.msg);
 }
 
 #[test]
-fn remote_spec() {
-    assert!(is_remote_spec("user@host:/tmp/x"));
-    assert!(!is_remote_spec("/tmp/x"));
-    assert!(is_remote_spec("[::1]:/tmp/x"));
-    assert!(is_remote_spec("user@[2001:db8::1]:/data"));
-    assert!(!is_remote_spec("C:/windows/path"));
-    assert_eq!(
-        split_host_path("[::1]:/tmp/x").unwrap(),
-        ("[::1]", "/tmp/x")
-    );
-    assert_eq!(
-        split_host_path("user@[::1]:/tmp/x").unwrap(),
-        ("user@[::1]", "/tmp/x")
-    );
+fn records_round_trip_both_ways() {
+    for crypt in [true, false] {
+        let (d, a) = conns(1, crypt);
+        let (_l1, mut dtx, mut drx) = open_link(d, crypt).unwrap();
+        let (_l2, mut atx, mut arx) = open_link(a, crypt).unwrap();
+        let big = vec![5u8; MAX_BODY];
+        let t = thread::spawn(move || {
+            for i in 0..50u8 {
+                dtx[0].send(i, &[&[i], &big[1..]]).unwrap();
+            }
+            dtx[0].send(99, &[]).unwrap();
+            assert!(dtx[0].send(1, &[&[0; MAX_BODY], b"x"]).is_err(), "too large");
+            let (ty, body) = drx[0].recv().unwrap();
+            assert_eq!((ty, body), (1, &b"back"[..]));
+        });
+        for i in 0..50u8 {
+            let (ty, body) = arx[0].recv().unwrap();
+            assert_eq!((ty, body.len(), body[0]), (i, MAX_BODY, i));
+        }
+        assert_eq!(arx[0].recv().unwrap(), (99, &[][..]));
+        atx[0].send(1, &[b"back"]).unwrap();
+        t.join().unwrap();
+    }
+}
+
+/// Send two records, let `change` edit the raw bytes, and return what the receiver says.
+fn tampered(change: impl Fn(&mut Vec<u8>, usize)) -> Fail {
+    let (d, a) = conns(1, true);
+    let (mitm_in, mitm_out) = socks();
+    let mut a = a;
+    // The accepter reads from a relay instead of the dialer.
+    let real = std::mem::replace(&mut a[0].sock, mitm_out);
+    let (_l1, mut tx, _rx) = open_link(d, true).unwrap();
+    let (_l2, _tx, mut rx) = open_link(a, true).unwrap();
+    tx[0].send(1, &[b"first record"]).unwrap();
+    tx[0].send(2, &[b"other record"]).unwrap();
+    let mut raw = vec![0u8; 2 * (4 + 1 + 12 + 16)];
+    let mut real = real;
+    real.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    real.read_exact(&mut raw).unwrap();
+    let one = raw.len() / 2;
+    change(&mut raw, one);
+    let mut w = mitm_in;
+    w.write_all(&raw).unwrap();
+    drop(w);
+    loop {
+        match rx[0].recv() {
+            Ok(_) => {}
+            Err(f) => return f,
+        }
+    }
 }
 
 #[test]
-fn rejects_unsafe_remote_paths() {
-    assert!(is_safe_rel("a/b/c.txt"));
-    assert!(is_safe_rel("root.bin"));
-    assert!(!is_safe_rel("/etc/passwd"));
-    assert!(!is_safe_rel("../secrets"));
-    assert!(!is_safe_rel("a/../../b"));
-    assert!(!is_safe_rel(""));
+fn tampered_records_are_rejected() {
+    let bad = "failed authentication";
+    assert!(tampered(|r, _| r[8] ^= 1).msg.contains(bad), "content or type");
+    assert!(tampered(|r, _| r[4] ^= 1).msg.contains(bad), "type");
+    assert!(tampered(|r, one| r.rotate_left(one)).msg.contains(bad), "reordered");
+    assert!(tampered(|r, one| r.copy_within(..one, one)).msg.contains(bad), "repeated");
+    assert!(tampered(|r, _| r[..4].fill(0xff)).msg.contains("bad record length"), "oversized");
+    assert!(tampered(|r, _| r[..4].fill(0)).msg.contains("bad record length"), "empty");
+    let f = tampered(|r, _| r.truncate(40));
+    assert!(f.retryable() && f.msg.contains("closed"), "{}", f.msg);
+}
+
+// --- a hand-driven source against the real sink ---
+
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new(name: &str) -> Self {
+        let d = std::env::temp_dir().join(format!("bbx-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Tmp(d)
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sink_opts(tree: bool) -> SinkOpts {
+    SinkOpts {
+        check: true,
+        compare: false,
+        fresh: false,
+        verify: false,
+        lock_wait: Duration::ZERO,
+        name: "out".into(),
+        report: Report { agent: true, tree, crypt: true, ..Default::default() },
+    }
+}
+
+fn file_msg(id: u64, size: u64, rel: &[u8]) -> Vec<u8> {
+    Enc::default().u64(id).u64(size).u32(0o644).i64(0).u32(0).bytes(rel).0
+}
+
+fn list_msg(tree: bool) -> Vec<u8> {
+    let f = msg::LIST_HASHED | if tree { msg::LIST_TREE } else { 0 };
+    Enc::default().u8(f).u64(0).u64(0).0
+}
+
+/// Run the sink against `script` and return the sink's result.
+fn against_sink(
+    dir: &std::path::Path,
+    tree: bool,
+    script: impl FnOnce(&mut SendHalf, &mut RecvHalf),
+) -> Result<(), Fail> {
+    let (d, a) = conns(1, true);
+    let dest = if tree { Dest::tree(dir) } else { Dest::one(&dir.join("out")) }.unwrap();
+    let t = thread::spawn(move || run_sink(a, dest, sink_opts(tree)));
+    let (_l, mut tx, mut rx) = open_link(d, true).unwrap();
+    script(&mut tx[0], &mut rx[0]);
+    drop((tx, rx, _l));
+    t.join().unwrap()
+}
+
+fn next(rx: &mut RecvHalf) -> (u8, Vec<u8>) {
+    loop {
+        let (ty, b) = rx.recv().unwrap();
+        if ty != msg::PING {
+            return (ty, b.to_vec());
+        }
+    }
 }
 
 #[test]
-fn parse_find_print0_keeps_spaces_and_newlines() {
-    // "a b.txt\0dir/\nfile.txt\0" — second name contains a newline
-    let mut raw = Vec::new();
-    raw.extend_from_slice(b"./a b.txt\0");
-    raw.extend_from_slice(b"./dir/\nfile.txt\0");
-    let files = parse_find_print0(&raw);
-    assert_eq!(files.len(), 2);
-    assert!(files.iter().any(|f| f == "a b.txt"));
-    assert!(files.iter().any(|f| f == "dir/\nfile.txt"));
-    // no trim of internal spaces
-    assert!(!files.iter().any(|f| f == "a b.txt ".trim() && f.ends_with(' ')));
+fn hostile_paths_never_leave_the_folder() {
+    let t = Tmp::new("hostile");
+    let root = t.0.join("in/dst");
+    std::fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(&t.0, root.join("link")).unwrap();
+    let bad: [&[u8]; 9] = [
+        b"../escape", b"/tmp/bbx-escape", b"a/../../escape", b"a//b", b"./x", b"..", b"link/escape",
+        b"nul\0", b"a/.x.bbx.partial",
+    ];
+    let r = against_sink(&root, true, |tx, rx| {
+        tx.send(msg::LIST, &[&list_msg(true)]).unwrap();
+        for (i, p) in bad.iter().enumerate() {
+            // Alternate files and folders: both create things.
+            for (id, dir) in [(2 * i as u64, false), (2 * i as u64 + 1, true)] {
+                if dir {
+                    let b = Enc::default().u64(id).u32(0o755).bytes(p).0;
+                    tx.send(msg::DIR, &[&b]).unwrap();
+                } else {
+                    tx.send(msg::FILE, &[&file_msg(id, 0, p)]).unwrap();
+                    let end = Enc::default().u64(id).u8(0).0;
+                    tx.send(msg::FILE_END, &[&end]).unwrap();
+                }
+                let (ty, b) = next(rx);
+                assert_eq!(ty, msg::FILE_DONE);
+                // A folder may legally be called like a partial file.
+                if !(dir && p.ends_with(b".partial")) {
+                    assert_eq!(b[8], msg::DONE_FAILED, "{:?} dir={dir}", printable(p));
+                }
+            }
+        }
+        tx.send(msg::FILES_END, &[&(2 * bad.len() as u64).to_le_bytes()]).unwrap();
+        tx.send(msg::BYE, &[]).unwrap();
+    });
+    assert_eq!(r.unwrap_err().kind, Kind::Files);
+    let names: Vec<_> = std::fs::read_dir(&t.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["in"], "nothing next to the destination");
+    assert_eq!(std::fs::read_dir(t.0.join("in")).unwrap().count(), 1);
 }
 
 #[test]
-fn parse_find_listing_keeps_names_and_empty() {
-    let mut raw = Vec::new();
-    raw.extend_from_slice(b"5\0./a b.txt\0");
-    raw.extend_from_slice(b"3\0./dir/\tfile.txt\0");
-    raw.extend_from_slice(b"4\0./dir/\nfile.txt\0");
-    raw.extend_from_slice(b"0\0./empty\0");
-    raw.extend_from_slice(b"1\0plain\0");
-    let files = parse_find_listing(&raw).unwrap().files;
-    assert_eq!(
-        files,
-        vec![
-            (5, "a b.txt".into()),
-            (3, "dir/\tfile.txt".into()),
-            (4, "dir/\nfile.txt".into()),
-            (0, "empty".into()),
-            (1, "plain".into()),
-        ]
-    );
-}
-
-#[test]
-fn parse_find_listing_malformed_names_the_record() {
-    let err = parse_find_listing(b"0\0ok\0nope\0bad\0").unwrap_err();
-    assert!(err.contains("malformed entry 1"), "{err}");
-    assert!(err.contains("nope\\0bad"), "{err}");
-
-    let err = parse_find_listing(b"12\0").unwrap_err();
-    assert!(err.contains("malformed entry 0"), "{err}");
-    assert!(err.contains("12"), "{err}");
-
-    let mut raw = vec![b'9'; 200];
-    raw.extend_from_slice(b"\0name\0");
-    let err = parse_find_listing(&raw).unwrap_err();
-    assert!(err.contains("malformed entry 0"), "{err}");
-    assert!(err.contains('…'), "{err}");
-    assert!(err.chars().count() < 160, "{err}");
-    assert!(!err.contains(&"9".repeat(120)), "{err}");
-}
-
-#[test]
-fn streams_for_len_matches_tree_cap() {
-    let cap = TREE_SINGLE_STREAM_MAX;
-    assert_eq!(streams_for_len(0, 8), 1);
-    assert_eq!(streams_for_len(cap, 8), 1);
-    assert_eq!(streams_for_len(cap + 1, 8), 8);
-    assert_eq!(streams_for_len(cap + 1, 1), 1);
-}
-
-#[test]
-fn find_printf_unsupported_is_empty_stdout_naming_the_option() {
-    assert!(find_printf_unsupported(
-        false,
-        b"",
-        b"find: unrecognized: -printf\n"
-    ));
-    assert!(!find_printf_unsupported(
-        false,
-        b"",
-        b"find: ./missing: No such file or directory\n"
-    ));
-    assert!(!find_printf_unsupported(
-        false,
-        b"1\0a\0",
-        b"find: unrecognized: -printf\n"
-    ));
-    assert!(!find_printf_unsupported(true, b"", b"find: unrecognized: -printf\n"));
-}
-
-#[test]
-#[cfg(unix)]
-fn dest_symlink_component_detected() {
-    let dir = std::env::temp_dir().join(format!("bbx_sym_{}", std::process::id()));
-    let outside = std::env::temp_dir().join(format!("bbx_sym_out_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&outside);
-    std::fs::create_dir_all(&dir).unwrap();
+fn a_folder_swapped_for_a_link_mid_run_is_not_followed() {
+    let t = Tmp::new("swap");
+    let (root, outside) = (t.0.join("dst"), t.0.join("outside"));
+    std::fs::create_dir_all(root.join("a")).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
-    let link = dir.join("link");
-    std::os::unix::fs::symlink(&outside, &link).unwrap();
-    assert!(dest_path_has_symlink(&dir, "link/file").unwrap());
-    assert!(!dest_path_has_symlink(&dir, "safe/file").unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&outside);
+    let r = against_sink(&root, true, |tx, rx| {
+        tx.send(msg::LIST, &[&list_msg(true)]).unwrap();
+        tx.send(msg::FILE, &[&file_msg(0, 3, b"a/f")]).unwrap();
+        assert_eq!(next(rx).0, msg::WANT);
+        std::fs::rename(root.join("a"), root.join("b")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("a")).unwrap();
+        let (id, off) = (0u64.to_le_bytes(), 0u64.to_le_bytes());
+        tx.send(msg::DATA, &[&id, &off, b"abc"]).unwrap();
+        tx.send(msg::CHUNK_END, &[&id, &off, blake3::hash(b"abc").as_bytes()]).unwrap();
+        assert_eq!(next(rx).1[8], msg::DONE_FAILED);
+        tx.send(msg::FILES_END, &[&1u64.to_le_bytes()]).unwrap();
+        tx.send(msg::BYE, &[]).unwrap();
+    });
+    assert!(r.is_err());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 
 #[test]
-fn sink_work_path_temp_for_fresh() {
-    let (p, is_temp) = sink_work_path("/tmp/bbx_dest.bin", 0).unwrap();
-    assert!(is_temp);
-    assert!(p.contains(".bbx.") && p.ends_with(".tmp"));
-    let (p2, is_temp2) = sink_work_path("/tmp/bbx_dest.bin", 100).unwrap();
-    assert!(!is_temp2);
-    assert_eq!(p2, "/tmp/bbx_dest.bin");
+fn protocol_violations_end_the_session() {
+    type Script = fn(&mut SendHalf);
+    fn data(tx: &mut SendHalf, off: u64, b: &[u8]) {
+        let _ = tx.send(msg::DATA, &[&[0; 8], &off.to_le_bytes(), b]);
+    }
+    fn end(tx: &mut SendHalf, idx: u64, h: &[u8]) {
+        let _ = tx.send(msg::CHUNK_END, &[&[0; 8], &idx.to_le_bytes(), h]);
+    }
+    let cases: [(&str, Script); 8] = [
+        ("not aligned", |tx| data(tx, 5, b"x")),
+        ("not asked for", |tx| data(tx, 9 * CHUNK as u64, b"x")),
+        ("out of order", |tx| {
+            data(tx, 0, b"xx");
+            data(tx, 1, b"x")
+        }),
+        ("cut short", |tx| {
+            data(tx, 0, b"xx");
+            end(tx, 0, &[0; 32])
+        }),
+        ("without data", |tx| end(tx, 0, &[0; 32])),
+        ("not offered", |tx| {
+            let _ = tx.send(msg::MATCH, &[&[0; 8], &[0; 8]]);
+        }),
+        ("before every file", |tx| {
+            let _ = tx.send(msg::BYE, &[]);
+        }),
+        ("bad file id", |tx| {
+            let _ = tx.send(msg::FILE, &[&file_msg(7, 1, b"")]);
+        }),
+    ];
+    for (want, script) in cases {
+        let t = Tmp::new("violate");
+        std::fs::write(t.0.join("out"), b"previous").unwrap();
+        let r = against_sink(&t.0, false, |tx, rx| {
+            tx.send(msg::LIST, &[&list_msg(false)]).unwrap();
+            tx.send(msg::FILE, &[&file_msg(0, 2 * CHUNK as u64, b"")]).unwrap();
+            assert_eq!(next(rx).0, msg::WANT);
+            script(tx);
+            // The reason reaches the peer before the connection closes.
+            let (ty, b) = next(rx);
+            assert_eq!(ty, msg::ERROR);
+            assert!(printable(&b[1..]).contains(want), "{want}: {}", printable(&b));
+        });
+        assert!(r.unwrap_err().msg.contains(want));
+        assert_eq!(std::fs::read(t.0.join("out")).unwrap(), b"previous");
+    }
 }
 
 #[test]
-fn walk_lists_nested_files() {
-    let dir = std::env::temp_dir().join(format!("bbx_walk_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("a/b")).unwrap();
-    std::fs::write(dir.join("a/b/c.txt"), b"hi").unwrap();
-    std::fs::write(dir.join("root.bin"), b"x").unwrap();
-    let files = walk_local_files(&dir).unwrap();
-    let rels: Vec<_> = files.iter().map(|(_, r)| r.as_str()).collect();
-    assert!(rels.contains(&"a/b/c.txt") || rels.iter().any(|r| r.ends_with("c.txt")));
-    assert!(rels.iter().any(|r| r.ends_with("root.bin")));
-    let _ = std::fs::remove_dir_all(&dir);
+fn a_damaged_chunk_fails_the_file() {
+    let t = Tmp::new("damaged");
+    let r = against_sink(&t.0, false, |tx, rx| {
+        tx.send(msg::LIST, &[&list_msg(false)]).unwrap();
+        tx.send(msg::FILE, &[&file_msg(0, 1, b"")]).unwrap();
+        assert_eq!(next(rx).0, msg::WANT);
+        tx.send(msg::DATA, &[&[0; 8], &[0; 8], b"x"]).unwrap();
+        tx.send(msg::CHUNK_END, &[&[0; 8], &[0; 8], &[1; 32]]).unwrap();
+        let (ty, b) = next(rx);
+        assert_eq!((ty, b[8]), (msg::FILE_DONE, msg::DONE_FAILED));
+        tx.send(msg::FILES_END, &[&1u64.to_le_bytes()]).unwrap();
+        tx.send(msg::BYE, &[]).unwrap();
+    });
+    assert!(r.unwrap_err().msg.contains("checksum mismatch"));
+    assert!(!t.0.join("out").exists());
 }
 
 #[test]
-fn port_range_parse() {
+fn a_huge_claimed_size_is_refused() {
+    let t = Tmp::new("huge");
+    let r = against_sink(&t.0, false, |tx, rx| {
+        tx.send(msg::LIST, &[&list_msg(false)]).unwrap();
+        tx.send(msg::FILE, &[&file_msg(0, u64::MAX, b"")]).unwrap();
+        assert_eq!(next(rx).0, msg::ERROR);
+    });
+    assert!(r.unwrap_err().msg.contains("not supported"));
+}
+
+/// Thousands of control messages each way, with buffers that hold only a few of them.
+#[test]
+fn heavy_control_traffic_with_tiny_buffers_does_not_deadlock() {
+    let t = Tmp::new("tiny");
+    let (src, dst) = (t.0.join("in"), t.0.join("out"));
+    std::fs::create_dir(&src).unwrap();
+    for i in 0..3000 {
+        std::fs::write(src.join(format!("{i:0>60}")), if i % 9 == 0 { "x" } else { "" }).unwrap();
+    }
+    let (d, a) = conns(2, true);
+    for c in d.iter().chain(&a) {
+        tune(&c.sock, 4096);
+    }
+    let dest = Dest::tree(&dst).unwrap();
+    let k = thread::spawn(move || run_sink(a, dest, sink_opts(true)));
+    let o = SourceOpts {
+        check: true,
+        preserve: false,
+        rate: 0,
+        report: Report { agent: true, tree: true, crypt: true, ..Default::default() },
+    };
+    run_source(d, list(&src, true).unwrap(), o).unwrap();
+    k.join().unwrap().unwrap();
+    assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 3000);
+}
+
+#[test]
+fn path_components_and_partial_names() {
+    assert_eq!(components(b"a/b c/d").unwrap().len(), 3);
+    for bad in [&b""[..], b"/a", b"a/", b"a//b", b".", b"a/../b", b"x\0y", &[b'a'; 5000]] {
+        assert!(components(bad).is_err(), "{bad:?}");
+    }
+    let p = partial_name(&CString::new("file").unwrap());
+    assert_eq!(p.to_bytes(), b".file.bbx.partial");
+    let long = CString::new(vec![b'n'; 255]).unwrap();
+    let p = partial_name(&long);
+    assert!(p.to_bytes().len() <= 255 && is_partial_name(p.to_bytes()));
+    assert!(!is_partial_name(b"file.bbx.partial") && !is_partial_name(b".file"));
+}
+
+#[test]
+fn peer_text_cannot_control_the_terminal() {
+    assert_eq!(printable(b"a\x1b[2Jb\n"), "a\\u{1b}[2Jb\\n");
+    assert_eq!(json_str("q\"\\\n\u{1b}"), "\"q\\\"\\\\\\u000a\\u001b\"");
+    const { assert!(DATA_LEN + 16 <= MAX_BODY) };
+}
+
+#[test]
+fn flags_keys_and_ports() {
+    let f = |a: &[&str]| parse_flags(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let d = f(&["a", "b"]).unwrap();
+    assert!(d.check && d.crypt && d.retry == 0 && d.streams == 8 && !d.agent);
+    let d = f(&["-C", "-E", "-A", "--fresh", "--verify", "--retry", "3", "--", "-x"]).unwrap();
+    assert!(!d.check && !d.crypt && d.compare && d.fresh && d.verify && d.retry == 3);
+    assert_eq!(d.rest, ["-x"]);
+    assert!(f(&["-s", "65"]).is_err() && f(&["-s", "0"]).is_err() && f(&["-q"]).is_err());
+    assert!(parse_key(&"ab".repeat(32)).is_ok());
+    assert!(parse_key("xyz").is_err());
+    assert!(parse_key(&"é".repeat(32)).is_err());
     assert_eq!(parse_port_range("50000-50010").unwrap(), (50000, 50010));
     assert_eq!(parse_port_range("1000:1001").unwrap(), (1000, 1001));
-    assert!(parse_port_range("0-10").is_err());
-    assert!(parse_port_range("20-10").is_err());
+    assert!(parse_port_range("0-10").is_err() && parse_port_range("20-10").is_err());
+    let l = bind_listener("127.0.0.1:0", Some((45000, 45050))).unwrap();
+    assert!((45000..=45050).contains(&l.local_addr().unwrap().port()));
 }
 
 #[test]
-fn bind_in_range() {
-    let l = bind_ephemeral(Some((45000, 45050))).unwrap();
-    let p = l.local_addr().unwrap().port();
-    assert!((45000..=45050).contains(&p));
+fn remote_specs() {
+    for yes in ["user@host:/tmp/x", "[::1]:/tmp/x", "user@[2001:db8::1]:/data", "host:rel"] {
+        assert!(is_remote_spec(yes), "{yes}");
+    }
+    for no in ["/tmp/x", "./a:b", "C:/windows/path", "plain"] {
+        assert!(!is_remote_spec(no), "{no}");
+    }
+    assert_eq!(split_host_path("user@[::1]:/tmp/x").unwrap(), ("user@[::1]", "/tmp/x"));
 }
 
 #[test]
-fn listen_spec_split() {
-    assert_eq!(split_listen_spec("0.0.0.0:0").unwrap(), ("0.0.0.0".into(), 0));
+fn addresses_and_quoting() {
+    assert!(cleartext_allowed("127.0.0.1:9").is_ok() && cleartext_allowed("[::1]").is_ok());
+    assert!(cleartext_allowed("0.0.0.0:0").is_err() && cleartext_allowed("10.0.0.1:5").is_err());
+    assert!(validate_advertise("10.0.0.1").is_ok() && validate_advertise("host.example").is_ok());
+    for bad in ["evil;rm -rf", "a b", ""] {
+        assert!(validate_advertise(bad).is_err());
+    }
     assert_eq!(split_listen_spec("127.0.0.1:9").unwrap(), ("127.0.0.1".into(), 9));
+    assert_eq!(split_listen_spec("[::1]:9").unwrap(), ("::1".into(), 9));
+    assert_eq!(shell_quote("a'b"), r#"'a'"'"'b'"#);
+    assert_eq!(shell_quote("~/a$b"), r#""$HOME/a\$b""#);
 }
 
-fn without_peer_env<T>(f: impl FnOnce() -> T) -> T {
-    let prev_allow = std::env::var("BBX_PEER_ALLOW").ok();
-    let prev_default = std::env::var("BBX_PEER_DEFAULT").ok();
-    unsafe {
-        std::env::remove_var("BBX_PEER_ALLOW");
-        std::env::remove_var("BBX_PEER_DEFAULT");
-    }
-    let out = f();
-    restore_env("BBX_PEER_ALLOW", prev_allow);
-    restore_env("BBX_PEER_DEFAULT", prev_default);
-    out
-}
-
-fn restore_env(key: &str, prev: Option<String>) {
-    unsafe {
-        match prev {
-            Some(v) => std::env::set_var(key, v),
-            None => std::env::remove_var(key),
+/// One test, because these variables belong to the whole process.
+#[test]
+fn local_allowlist_follows_the_remote() {
+    let names = ["BBX_PEER_ALLOW", "BBX_PEER_DEFAULT", "BBX_ADVERTISE"];
+    let prev: Vec<_> = names.iter().map(std::env::var).collect();
+    let set = |k: &str, v: Option<&str>| unsafe {
+        match v {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
         }
-    }
-}
-
-#[test]
-fn accept_stops_when_agent_gone_and_idle() {
-    without_peer_env(|| {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let start = std::time::Instant::now();
-        let mut gone = || Some("remote source exited exit status: 1".to_string());
-        let err = accept_streams(&listener, 2, 64 * 1024, "sink", None, Some(&mut gone))
-            .unwrap_err();
-        let elapsed = start.elapsed();
-        assert!(err.contains("remote source exited exit status: 1"), "{err}");
-        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
-    });
-}
-
-#[test]
-fn accept_queued_streams_when_agent_already_gone() {
-    without_peer_env(|| {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let streams = 3usize;
-        let mut clients = Vec::new();
-        for id in 0..streams {
-            let mut c = std::net::TcpStream::connect(addr).unwrap();
-            c.write_all(&(id as u32).to_le_bytes()).unwrap();
-            clients.push(c);
-        }
-        let mut calls = 0u32;
-        let mut gone = || {
-            calls += 1;
-            Some("remote source exited exit status: 0".to_string())
-        };
-        let conns =
-            accept_streams(&listener, streams, 64 * 1024, "sink", None, Some(&mut gone)).unwrap();
-        assert_eq!(conns.len(), streams);
-        assert_eq!(calls, 0, "queued connections must be accepted without polling the agent");
-    });
-}
-
-#[test]
-fn local_allowlist_loopback_advertise() {
-    let prev_allow = std::env::var("BBX_PEER_ALLOW").ok();
-    let prev_default = std::env::var("BBX_PEER_DEFAULT").ok();
-    let prev_adv = std::env::var("BBX_ADVERTISE").ok();
-    unsafe {
-        std::env::remove_var("BBX_PEER_ALLOW");
-        std::env::remove_var("BBX_PEER_DEFAULT");
-    }
-    let cases = [
+    };
+    set("BBX_PEER_ALLOW", None);
+    let mut got = Vec::new();
+    // Loopback stays in each list, because other tests accept connections meanwhile.
+    for (remote, adv, want) in [
         ("user@127.0.0.1", "203.0.113.9", vec!["127.0.0.1", "203.0.113.9"]),
         ("user@127.0.0.1", "files.example", vec!["127.0.0.1"]),
-        ("user@192.0.2.10", "203.0.113.9", vec!["192.0.2.10"]),
-    ];
-    let mut got = Vec::new();
-    for (remote, advertise, expect) in cases {
-        unsafe {
-            std::env::remove_var("BBX_PEER_DEFAULT");
-            std::env::set_var("BBX_ADVERTISE", advertise);
-        }
+    ] {
+        set("BBX_PEER_DEFAULT", None);
+        set("BBX_ADVERTISE", Some(adv));
         ensure_local_peer_default(remote, true).unwrap();
-        let allow = peer_allowlist().unwrap().expect("allowlist");
-        let expect: Vec<std::net::IpAddr> = expect.into_iter().map(|s| s.parse().unwrap()).collect();
-        got.push((allow, expect, remote, advertise));
+        got.push((peer_allowlist().unwrap().unwrap(), want));
     }
-    restore_env("BBX_PEER_ALLOW", prev_allow);
-    restore_env("BBX_PEER_DEFAULT", prev_default);
-    restore_env("BBX_ADVERTISE", prev_adv);
-    for (allow, expect, remote, advertise) in got {
-        assert_eq!(allow, expect, "{remote} advertise={advertise}");
+    for (k, v) in names.iter().zip(&prev) {
+        set(k, v.as_deref().ok());
     }
+    for (list, want) in got {
+        let want: Vec<std::net::IpAddr> = want.iter().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(list, want);
+    }
+}
+
+#[test]
+fn accept_stops_when_the_agent_is_gone() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let t = Instant::now();
+    let mut gone = || Some(Fail::local("remote source exited"));
+    let e = accept_streams(&l, 65536, "sink", HELLO, &KEY, Some(&mut gone)).unwrap_err();
+    assert!(e.msg.contains("remote source exited") && t.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
 fn old_agent_mark_survives_split_reads() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     let saw = AtomicBool::new(false);
     let mut carry = Vec::new();
-    let text = b"bbx: unknown flag --key-stdin\n";
-    for &b in text {
-        feed_stderr_scan(&mut carry, &[b], &saw);
+    for b in b"bbx: unknown flag --proto\n" {
+        feed_stderr_scan(&mut carry, &[*b], &saw);
     }
-    assert!(saw.load(Ordering::Relaxed), "one-byte reads must still match");
-
-    let saw = AtomicBool::new(false);
-    let mut carry = Vec::new();
-    feed_stderr_scan(&mut carry, b"bbx: unknown flag --key-stdi", &saw);
-    assert!(!saw.load(Ordering::Relaxed));
-    feed_stderr_scan(&mut carry, b"n\n", &saw);
     assert!(saw.load(Ordering::Relaxed));
-
     let saw = AtomicBool::new(false);
-    let mut carry = Vec::new();
-    feed_stderr_scan(&mut carry, b"bbx: rejected something else\n", &saw);
+    feed_stderr_scan(&mut Vec::new(), b"bbx: rejected something else\n", &saw);
     assert!(!saw.load(Ordering::Relaxed));
-    assert_eq!(OLD_AGENT_MARK, b"unknown flag --key-stdin");
 }
 
 #[test]
-fn stderr_relay_stops_when_pipe_stays_open() {
-    use std::os::unix::io::FromRawFd;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
-    let mut fds = [0i32; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    let read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-    let _write = unsafe { std::fs::File::from_raw_fd(fds[1]) };
-    let saw = Arc::new(AtomicBool::new(false));
-    let done = Arc::new(AtomicBool::new(true));
-    let tail = Arc::new(Mutex::new(Vec::new()));
-    let start = std::time::Instant::now();
-    relay_stderr(read, saw, done, tail);
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed >= std::time::Duration::from_millis(100),
-        "drain bound was not applied: {elapsed:?}"
-    );
-    assert!(
-        elapsed < STDERR_RELAY_DRAIN + std::time::Duration::from_secs(1),
-        "relay blocked past the drain bound: {elapsed:?}"
-    );
+fn stderr_relay_stops_when_the_pipe_stays_open() {
+    let (read, _write) = std::io::pipe().unwrap();
+    let t = Instant::now();
+    relay_stderr(read, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+    let e = t.elapsed();
+    assert!(e >= Duration::from_millis(100) && e < STDERR_RELAY_DRAIN + Duration::from_secs(1));
 }
 
 #[test]
-fn shutdown_relay_detaches_when_thread_blocks() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    use std::thread;
-    let done = AtomicBool::new(false);
+fn shutdown_relay_detaches_when_the_thread_blocks() {
     let stop = Arc::new(AtomicBool::new(false));
-    let started = Arc::new(AtomicBool::new(false));
-    let mut relay = Some(thread::spawn({
-        let stop = Arc::clone(&stop);
-        let started = Arc::clone(&started);
-        move || {
-            started.store(true, Ordering::Relaxed);
-            while !stop.load(Ordering::Relaxed) {
-                thread::sleep(std::time::Duration::from_millis(20));
-            }
+    let s = Arc::clone(&stop);
+    let mut relay = Some(thread::spawn(move || {
+        while !s.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(20));
         }
     }));
-    while !started.load(Ordering::Relaxed) {
-        thread::sleep(std::time::Duration::from_millis(1));
-    }
-    let start = std::time::Instant::now();
-    release_relay(&mut relay, &done);
-    let elapsed = start.elapsed();
+    let t = Instant::now();
+    release_relay(&mut relay, &AtomicBool::new(false));
     stop.store(true, Ordering::Relaxed);
-    assert!(relay.is_none());
-    assert!(
-        elapsed >= std::time::Duration::from_millis(100),
-        "detached before the drain bound: {elapsed:?}"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_secs(1),
-        "release blocked past the drain bound: {elapsed:?}"
-    );
-}
-
-#[test]
-fn key_write_after_exit_reports_ssh_status() {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg("echo 'ssh: Connection refused' >&2; exit 255")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let mut agent = SshAgent::start(child, stderr);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while agent.child.try_wait().unwrap().is_none() {
-        assert!(std::time::Instant::now() < deadline, "helper did not exit");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let err = agent.write_key(&[0x11; 32]).unwrap_err();
-    assert!(err.contains("255"), "{err}");
-    assert!(err.contains("Connection refused"), "{err}");
-    assert!(!err.to_lowercase().contains("broken pipe"), "{err}");
-}
-
-#[test]
-fn old_remote_key_stdin_is_upgrade_error() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!(
-        "bbx-fake-ssh-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let ssh = dir.join("ssh");
-    std::fs::write(
-        &ssh,
-        "#!/bin/sh\ncat >/dev/null\necho 'bbx: unknown flag --key-stdin' >&2\nexit 1\n",
-    )
-    .unwrap();
-    let mut perm = std::fs::metadata(&ssh).unwrap().permissions();
-    perm.set_mode(0o755);
-    std::fs::set_permissions(&ssh, perm).unwrap();
-    let prev = std::env::var("PATH").unwrap_or_default();
-    unsafe {
-        std::env::set_var("PATH", format!("{}:{}", dir.display(), prev));
-    }
-    let result = ssh_spawn("host", "bbx source --key-stdin", Some(&[0x22; 32])).and_then(|mut agent| {
-        finish_agent(&mut agent, Ok(()), "remote")
-    });
-    unsafe {
-        std::env::set_var("PATH", &prev);
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-    let err = result.unwrap_err();
-    assert_eq!(err, OLD_AGENT_MSG);
-}
-
-#[test]
-fn parse_find_listing_reports_symlinks_and_empty_dirs() {
-    let raw = b"5\0./a\0L\0./link\0D\0./empty\0D\0.\0L\0./d/l2\0";
-    let l = parse_find_listing(raw).unwrap();
-    assert_eq!(l.files, vec![(5, "a".into())]);
-    assert_eq!(l.symlinks, vec!["link".to_string(), "d/l2".to_string()]);
-    assert_eq!(l.empty_dirs, vec!["empty".to_string()]);
-}
-
-/// A size the filesystem refuses must fail without leaving the temp file behind.
-#[test]
-fn sink_removes_temp_when_set_len_fails() {
-    let dir = std::env::temp_dir().join(format!("bbx_setlen_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let out = dir.join("out.bin");
-    std::fs::write(&out, b"old").unwrap();
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (conn, _) = listener.accept().unwrap();
-    peer.write_all(crate::MAGIC).unwrap();
-    peer.write_all(&0u32.to_le_bytes()).unwrap(); // flags
-    peer.write_all(&u64::MAX.to_le_bytes()).unwrap(); // size
-    peer.write_all(&1u32.to_le_bytes()).unwrap(); // streams
-
-    let r = finish_sink(
-        vec![conn], out.to_str().unwrap(), 1, false, 0, false, None, false, true, 0,
-    );
-    let names: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    let kept = std::fs::read(&out).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(r.is_err());
-    assert_eq!(names, ["out.bin"]);
-    assert_eq!(kept, b"old");
+    assert!(relay.is_none() && t.elapsed() < Duration::from_secs(1));
 }

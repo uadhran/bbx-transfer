@@ -1,29 +1,26 @@
 //! SSH bootstrap: remote command quoting, agent spawn, banner parsing, agent lifecycle.
 
-use crate::cli::parse_key;
-use crate::crypto::hex;
+use crate::link::{Fail, Kind};
+use crate::util::hex;
+use crate::PROTO;
 use crate::net::io_timeout;
 use std::env;
 use std::io::{self, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Substring an old agent prints when it rejects `--key-stdin`.
-pub(crate) const OLD_AGENT_MARK: &[u8] = b"unknown flag --key-stdin";
+/// Substring a 1.x agent prints when it rejects `--proto`.
+pub(crate) const OLD_AGENT_MARK: &[u8] = b"unknown flag --proto";
 pub(crate) const OLD_AGENT_MSG: &str =
-    "remote bbx does not support --key-stdin; upgrade the remote to 1.1.0";
+    "remote bbx is 1.x; install 2.0 on it (scripts/install-remote.sh)";
 /// After the ssh child has exited, stop relaying stderr even if the pipe stays open
 /// (ControlMaster / ControlPersist can keep the write end alive).
 pub(crate) const STDERR_RELAY_DRAIN: Duration = Duration::from_millis(200);
-const STDERR_TAIL: usize = 4096;
 const RELAY_POLL_MS: libc::c_int = 50;
-
-/// A started remote agent with its banner: port, session key, resume offset.
-type AgentBanner = (SshAgent, u16, Option<[u8; 32]>, u64);
 
 /// Quote a path/arg for remote `sh` via ssh.
 /// Leading `~/` becomes `"$HOME/..."` so tilde expands (single-quoted `~` does not).
@@ -48,26 +45,24 @@ pub(crate) fn remote_bin() -> String {
     env::var("BBX_REMOTE").unwrap_or_else(|_| "bbx".into())
 }
 
-pub(crate) fn ce_flags(check: bool, crypt: bool) -> String {
-    format!(
-        "{} {}",
-        if check { "-c" } else { "-C" },
-        if crypt { "-e" } else { "-E" }
-    )
+/// ssh uses 255 for its own failures, such as a lost connection.
+fn exit_fail(role: &str, st: std::process::ExitStatus) -> Fail {
+    let msg = format!("{role} exited: {st}");
+    if st.code() == Some(255) {
+        Fail::net(msg)
+    } else {
+        Fail::local(msg)
+    }
 }
 
-pub(crate) fn resume_flag(resume: bool) -> &'static str {
-    if resume { " -A" } else { "" }
-}
-
-/// Prefer transfer error; kill agent on failure; surface non-zero agent exit if transfer OK.
-/// Bounded wait so a stuck remote agent cannot hang the local process forever.
+/// Prefer the transfer error; kill the agent when the session broke. The wait is bounded,
+/// so a stuck remote agent cannot hang this process.
 pub(crate) fn finish_agent(
     agent: &mut SshAgent,
-    transfer: Result<(), String>,
+    transfer: Result<(), Fail>,
     role: &str,
-) -> Result<(), String> {
-    if transfer.is_err() {
+) -> Result<(), Fail> {
+    if transfer.as_ref().is_err_and(|f| f.kind != Kind::Files) {
         let _ = agent.child.kill();
     }
     let limit = agent_wait_timeout();
@@ -78,24 +73,22 @@ pub(crate) fn finish_agent(
             Ok(None) if Instant::now() >= deadline => {
                 let _ = agent.child.kill();
                 let _ = agent.child.wait();
-                break Err(format!(
-                    "{role} wait timed out after {}s",
-                    limit.as_secs()
-                ));
+                break Err(Fail::local(format!("{role} wait timed out after {}s", limit.as_secs())));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(50)),
-            Err(e) => break Err(format!("{role} wait: {e}")),
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(e) => break Err(Fail::local(format!("{role} wait: {e}"))),
         }
     };
     agent.shutdown_relay();
     if agent.saw_old_agent() {
-        return Err(OLD_AGENT_MSG.into());
+        return Err(Fail::local(OLD_AGENT_MSG));
     }
-    match (transfer, st) {
-        (Err(e), _) => Err(e),
-        (Ok(()), Ok(s)) if s.success() => Ok(()),
-        (Ok(()), Ok(s)) => Err(format!("{role} exited {s}")),
-        (Ok(()), Err(e)) => Err(e),
+    transfer?;
+    match st? {
+        s if s.success() => Ok(()),
+        // Every file was confirmed, so only the ssh connection itself was lost.
+        s if s.code() == Some(255) => Ok(()),
+        s => Err(exit_fail(role, s)),
     }
 }
 
@@ -125,22 +118,12 @@ pub(crate) fn feed_stderr_scan(carry: &mut Vec<u8>, chunk: &[u8], saw: &AtomicBo
     }
 }
 
-fn push_tail(tail: &Mutex<Vec<u8>>, chunk: &[u8]) {
-    let mut buf = tail.lock().unwrap_or_else(|e| e.into_inner());
-    buf.extend_from_slice(chunk);
-    if buf.len() > STDERR_TAIL {
-        let drop_n = buf.len() - STDERR_TAIL;
-        buf.drain(..drop_n);
-    }
-}
-
 /// Copy ssh stderr to this process as raw bytes, flushing each read.
 /// `child_done` makes the loop stop after `STDERR_RELAY_DRAIN` even if the pipe stays open.
 pub(crate) fn relay_stderr<R: Read + AsRawFd>(
     mut stderr: R,
     saw: Arc<AtomicBool>,
     child_done: Arc<AtomicBool>,
-    tail: Arc<Mutex<Vec<u8>>>,
 ) {
     let fd = stderr.as_raw_fd();
     let mut carry = Vec::new();
@@ -185,7 +168,6 @@ pub(crate) fn relay_stderr<R: Read + AsRawFd>(
                 let mut out = io::stderr();
                 let _ = out.write_all(chunk);
                 let _ = out.flush();
-                push_tail(&tail, chunk);
                 feed_stderr_scan(&mut carry, chunk, &saw);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -200,7 +182,6 @@ pub(crate) struct SshAgent {
     child_done: Arc<AtomicBool>,
     relay_done: Arc<AtomicBool>,
     saw_old: Arc<AtomicBool>,
-    tail: Arc<Mutex<Vec<u8>>>,
 }
 
 /// Sets `relay_done` when the relay thread returns, including on panic.
@@ -236,15 +217,13 @@ impl SshAgent {
         let child_done = Arc::new(AtomicBool::new(false));
         let relay_done = Arc::new(AtomicBool::new(false));
         let saw_old = Arc::new(AtomicBool::new(false));
-        let tail = Arc::new(Mutex::new(Vec::new()));
         let relay = thread::spawn({
             let child_done = Arc::clone(&child_done);
             let relay_done = Arc::clone(&relay_done);
             let saw_old = Arc::clone(&saw_old);
-            let tail = Arc::clone(&tail);
             move || {
                 let _finished = RelayFinished(relay_done);
-                relay_stderr(stderr, saw_old, child_done, tail);
+                relay_stderr(stderr, saw_old, child_done);
             }
         });
         // stderr was moved into the thread; the Child must not also own it.
@@ -255,17 +234,11 @@ impl SshAgent {
             child_done,
             relay_done,
             saw_old,
-            tail,
         }
     }
 
     pub(crate) fn saw_old_agent(&self) -> bool {
         self.saw_old.load(Ordering::Relaxed)
-    }
-
-    fn stderr_text(&self) -> String {
-        let buf = self.tail.lock().unwrap_or_else(|e| e.into_inner());
-        String::from_utf8_lossy(&buf).trim().to_string()
     }
 
     /// Unblock the relay. Join it if it finishes within `STDERR_RELAY_DRAIN`.
@@ -277,29 +250,21 @@ impl SshAgent {
 
     /// Write one hex line and close ssh stdin. A closed pipe is reported with the
     /// ssh status and the stderr already printed, never as a bare broken-pipe error.
-    pub(crate) fn write_key(&mut self, key: &[u8; 32]) -> Result<(), String> {
+    pub(crate) fn write_key(&mut self, key: &[u8; 32]) -> Result<(), Fail> {
         let mut stdin = self.child.stdin.take().ok_or("ssh stdin")?;
         let line = format!("{}\n", hex(key));
         if stdin.write_all(line.as_bytes()).is_err() {
             drop(stdin);
             self.shutdown_relay();
-            let status = match self.child.try_wait() {
-                Ok(Some(st)) => st.to_string(),
-                Ok(None) => {
-                    let _ = self.child.kill();
-                    match self.child.wait() {
-                        Ok(st) => st.to_string(),
-                        Err(e) => format!("wait: {e}"),
-                    }
-                }
-                Err(e) => format!("wait: {e}"),
-            };
-            let printed = self.stderr_text();
-            return Err(if printed.is_empty() {
-                format!("ssh exited {status} before the session key was sent")
-            } else {
-                format!("ssh exited {status} before the session key was sent: {printed}")
-            });
+            if self.saw_old_agent() {
+                return Err(Fail::local(OLD_AGENT_MSG));
+            }
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                let _ = self.child.kill();
+            }
+            let st = self.child.wait().map_err(|e| Fail::local(format!("ssh wait: {e}")))?;
+            // Its own message was relayed to stderr already.
+            return Err(exit_fail("ssh (before the session key was sent)", st));
         }
         drop(stdin);
         Ok(())
@@ -317,7 +282,7 @@ fn ssh_agent(
     remote_cmd: &str,
     key: Option<&[u8; 32]>,
     pipe_stdout: bool,
-) -> Result<SshAgent, String> {
+) -> Result<SshAgent, Fail> {
     let mut cmd = Command::new("ssh");
     cmd.arg(remote).arg(remote_cmd);
     cmd.stdin(if key.is_some() {
@@ -344,93 +309,71 @@ pub(crate) fn ssh_spawn(
     remote: &str,
     remote_cmd: &str,
     key: Option<&[u8; 32]>,
-) -> Result<SshAgent, String> {
+) -> Result<SshAgent, Fail> {
     ssh_agent(remote, remote_cmd, key, false)
 }
 
-/// Read PORT, optional KEY, optional RESUME from remote agent stdout.
+/// Start a listening agent and read its `PORT` and `PROTO` lines.
 pub(crate) fn ssh_start_banner(
     remote: &str,
     remote_cmd: &str,
-    expect_key: bool,
-    expect_resume: bool,
-    key: Option<&[u8; 32]>,
-) -> Result<AgentBanner, String> {
-    let mut agent = ssh_agent(remote, remote_cmd, key, true)?;
+    key: &[u8; 32],
+) -> Result<(SshAgent, u16), Fail> {
+    let mut agent = ssh_agent(remote, remote_cmd, Some(key), true)?;
     let mut stdout = agent.child.stdout.take().ok_or("ssh stdout")?;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 256];
-    let mut need = 1;
-    if expect_key {
-        need += 1;
-    }
-    if expect_resume {
-        need += 1;
-    }
-    loop {
-        let n = stdout.read(&mut tmp).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.iter().filter(|&&b| b == b'\n').count() >= need || buf.len() > 768 {
-            break;
+    let field = |buf: &[u8], name: &str| -> Option<String> {
+        String::from_utf8_lossy(buf)
+            .split_inclusive('\n')
+            .filter(|l| l.ends_with('\n'))
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ').map(|v| v.trim().to_string()))
+    };
+    // A login script may print before the banner, so look for the lines instead of counting.
+    while field(&buf, "PROTO").is_none() && buf.len() < 64 * 1024 {
+        match stdout.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(Fail::net(format!("ssh stdout: {e}"))),
         }
     }
     thread::spawn(move || {
-        let mut sink = io::sink();
-        let _ = io::copy(&mut stdout, &mut sink);
+        let _ = io::copy(&mut stdout, &mut io::sink());
     });
-
-    let s = String::from_utf8_lossy(&buf);
-    let mut port: Option<u16> = None;
-    let mut key: Option<[u8; 32]> = None;
-    let mut resume_from: u64 = 0;
-    for line in s.lines() {
-        let mut w = line.split_whitespace();
-        match w.next() {
-            Some("PORT") => {
-                port = Some(
-                    w.next()
-                        .ok_or("PORT missing value")?
-                        .parse()
-                        .map_err(|_| "bad PORT")?,
-                );
-            }
-            Some("KEY") => {
-                key = Some(parse_key(w.next().ok_or("KEY missing value")?)?);
-            }
-            Some("RESUME") => {
-                resume_from = w
-                    .next()
-                    .ok_or("RESUME missing value")?
-                    .parse()
-                    .map_err(|_| "bad RESUME")?;
-            }
-            _ => {}
+    let port = field(&buf, "PORT").and_then(|p| p.parse::<u16>().ok());
+    let proto = field(&buf, "PROTO");
+    match (port, proto) {
+        (Some(port), Some(p)) if p == PROTO.to_string() => Ok((agent, port)),
+        (Some(_), _) => Err(banner_fail(&mut agent, OLD_AGENT_MSG.into())),
+        (None, _) => {
+            // The agent's own message was relayed already; wait for its exit status.
+            Err(banner_fail(&mut agent, "the remote bbx did not start".into()))
         }
     }
-    let port = match port {
-        Some(p) => p,
-        None => return Err(banner_fail(&mut agent, format!("remote did not print PORT: {s:?}"))),
-    };
-    if expect_key && key.is_none() {
-        return Err(banner_fail(
-            &mut agent,
-            format!("remote did not print KEY (upgrade remote bbx?): {s:?}"),
-        ));
-    }
-    Ok((agent, port, key, resume_from))
 }
 
-fn banner_fail(agent: &mut SshAgent, msg: String) -> String {
+fn banner_fail(agent: &mut SshAgent, msg: String) -> Fail {
     agent.shutdown_relay();
-    let msg = if agent.saw_old_agent() {
-        OLD_AGENT_MSG.to_string()
-    } else {
-        msg
-    };
+    let old = agent.saw_old_agent();
+    let gone = agent.child.try_wait().ok().flatten();
     let _ = agent.child.kill();
     let _ = agent.child.wait();
-    msg
+    match gone {
+        _ if old => Fail::local(OLD_AGENT_MSG),
+        Some(st) => exit_fail(&msg, st),
+        None => Fail::local(msg),
+    }
+}
+
+/// Why a dialing agent will never connect, once it has exited.
+pub(crate) fn agent_exit(agent: &mut SshAgent, role: &str) -> Option<Fail> {
+    if agent.saw_old_agent() {
+        return Some(Fail::local(OLD_AGENT_MSG));
+    }
+    match agent.child.try_wait() {
+        Ok(Some(st)) => Some(exit_fail(role, st)),
+        Ok(None) => None,
+        Err(e) => Some(Fail::local(format!("{role} wait: {e}"))),
+    }
 }
