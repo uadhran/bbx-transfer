@@ -26,15 +26,14 @@ Honest split: **shipped**, **open**, **out of scope for now**.
 | **1.1.1** | Test-only fix for the key-stdin command-line test; first 1.1.x release with binaries |
 | **1.1.2** | `-r` pull uses each file's size from GNU find; files ≤1 MiB use 1 stream, larger files use `-s`; find without `-printf` warns and uses 1 stream |
 | **1.1.3** | Disk space reserved before data arrives (Linux); `-r` pull warns about skipped symlinks and empty dirs; constant-time stream-id MAC check; timeouts matched by error kind; USAGE recipes default to encrypt + BLAKE3; CI runs clippy and `cargo audit` |
+| **1.1.4** | A failed resize of the output no longer leaves a temp file; the `done` line says MiB/s, which is what it always measured; REPORT speed claims corrected |
 | **C8 partial** | Windows: `FileExt` cfg only (not full support) |
 
 Protocol: [SPEC.md](SPEC.md).
 
 ## Open
 
-| ID | Item | Notes |
-|----|------|--------|
-| C8 | Windows | hard; only `FileExt` cfg so far |
+Nothing is scheduled for 1.x.
 
 ## Closed — will not implement (product boundary)
 
@@ -47,7 +46,12 @@ These were research “gaps” that are **out of product scope**, not deferred b
 | F4 | Delta/dedup | rsync/`sy` territory |
 | F5 | S3 | Not this tool |
 | F6 | bbcp wire compat | Different protocol by design |
+| C8 | Windows | Not needed for this tool; only the `FileExt` cfg exists |
 | C10 | crates.io publish | Name `bbx` taken (BBCode); binary releases via GitHub (C9) |
+
+Measured, not planned: larger or autotuned socket buffers. On our link 8, 16 and 32 streams pulled 200 MiB at
+3.43, 3.91 and 3.85 MiB/s (mean of 3 runs, 1.1.3). The rate levels off at 16 streams, so buffers are unlikely to add
+more. Buffers themselves were not tested.
 
 ## Version
 
