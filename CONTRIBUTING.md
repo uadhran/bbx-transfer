@@ -11,7 +11,7 @@ cargo build --release
 ## Where to start
 
 1. Read **[ROADMAP.md](ROADMAP.md)** — shipped vs open vs non-goals.  
-2. Pick an **open** item; skip non-goals (QUIC, crates.io) unless design first.  
+2. Nothing is scheduled for 1.x, so open an issue before starting a change. Skip non-goals (QUIC, crates.io, Windows).  
 3. Open a PR against `master`.  
 4. Wire changes → update **[SPEC.md](SPEC.md)** in the same PR.  
 5. Binary is `bbx`; GitHub repo is `bbx-transfer`. Do not publish as crate name `bbx` (taken).
@@ -25,4 +25,4 @@ cargo build --release
 
 ## Good first issues
 
-See ROADMAP **Open for contributors**. File a GitHub issue with the roadmap ID (e.g. `C2`) if none exists yet.
+Bug reports with a failing test, and documentation fixes, are the best place to start. Open a GitHub issue first if none exists yet.

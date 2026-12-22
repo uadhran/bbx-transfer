@@ -19,14 +19,14 @@ Same `bbx` version on **both** hosts.
 ## Install (both ends)
 
 ```sh
-cargo build --release
-# local: target/release/bbx
-# remote: same binary
+rustup target add x86_64-unknown-linux-musl   # once
+cargo build --release --target x86_64-unknown-linux-musl
+# use target/x86_64-unknown-linux-musl/release/bbx on both ends
 ./scripts/install-remote.sh user@host /home/user/bin/bbx
 export BBX_REMOTE=/home/user/bin/bbx
 ```
 
-Or copy by hand: `scp target/release/bbx user@host:~/bin/bbx`.
+Or copy by hand: `scp target/x86_64-unknown-linux-musl/release/bbx user@host:~/bin/bbx`. The musl build is static, so it also runs on servers with an older glibc. [Releases](https://github.com/uadhran/bbx-transfer/releases) have the same build ready to download.
 
 ## Quick remote push / pull
 
@@ -34,10 +34,12 @@ Or copy by hand: `scp target/release/bbx user@host:~/bin/bbx`.
 
 ```sh
 export BBX_REMOTE=/path/to/bbx   # on remote
-bbx cp -s 8 -P 1 -C -E big.bin user@host:~/big.bin   # push
-bbx cp -s 8 -P 1 -C -E user@host:~/big.bin ./big.bin  # pull
-# defaults without -C -E: BLAKE3 + encrypt on
+bbx cp -s 8 -P 1 big.bin user@host:~/big.bin    # push
+bbx cp -s 8 -P 1 user@host:~/big.bin ./big.bin  # pull
+# BLAKE3 check and encryption are on by default
 ```
+
+On a slow long-distance link also try `-s 16`.
 
 ## Firewall: fixed port range
 
@@ -110,6 +112,8 @@ Session key over SSH: the listener path still uses the `KEY` banner. Dial-out (e
 - **1.1.0:** `-V` and `--version` print `bbx 1.1.0`. On 1.1.0, encrypted `bbx cp` pull, push `-z`, and pull `-z` with a fixed key require a 1.1.0 remote. The key is no longer passed as `BBX_KEY=` in the ssh command.
 - **1.1.1:** `-V` and `--version` print `bbx 1.1.1`. Test-only fix; 1.1.0 and 1.1.1 binaries interoperate.
 - **1.1.2:** `-r` pull reads each file's size with GNU `find -printf`. Files of 1 MiB or less use 1 stream; larger files use `-s`. If the remote find has no `-printf`, bbx warns once and uses 1 stream per file.
+- **1.1.3:** on Linux the receiver reserves disk space first where the filesystem supports it, so a full disk fails at the start instead of partway through. `-r` pull warns about the symlinks and empty directories it skips.
+- **1.1.4:** a failed resize of the output no longer leaves a temp file. The `done` line says `MiB/s`; the number itself did not change. 1.1.3 and 1.1.4 interoperate.
 - **Encrypted wire:** control header includes 32-byte salt — peers without this framing will not interoperate.
 
 ## Docs
