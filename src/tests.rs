@@ -261,6 +261,7 @@ fn sink_opts(tree: bool) -> SinkOpts {
         check: true,
         compare: false,
         fresh: false,
+        preserve: false,
         verify: false,
         lock_wait: Duration::ZERO,
         name: "out".into(),
@@ -284,6 +285,9 @@ fn against_sink(
     script: impl FnOnce(&mut SendHalf, &mut RecvHalf),
 ) -> Result<(), Fail> {
     let (d, a) = conns(1, true);
+    for c in d.iter().chain(&a) {
+        tune(&c.sock, 64 * 1024);
+    }
     let dest = if tree { Dest::tree(dir) } else { Dest::one(&dir.join("out")) }.unwrap();
     let t = thread::spawn(move || run_sink(a, dest, sink_opts(tree)));
     let (_l, mut tx, mut rx) = open_link(d, true).unwrap();
@@ -334,6 +338,7 @@ fn hostile_paths_never_leave_the_folder() {
         }
         tx.send(msg::FILES_END, &[&(2 * bad.len() as u64).to_le_bytes()]).unwrap();
         tx.send(msg::BYE, &[]).unwrap();
+        while next(rx).0 != msg::BYE {}
     });
     assert_eq!(r.unwrap_err().kind, Kind::Files);
     let names: Vec<_> = std::fs::read_dir(&t.0).unwrap().map(|e| e.unwrap().file_name()).collect();
@@ -386,7 +391,7 @@ fn protocol_violations_end_the_session() {
         }),
         ("without data", |tx| end(tx, 0, &[0; 32])),
         ("not offered", |tx| {
-            let _ = tx.send(msg::MATCH, &[&[0; 8], &[0; 8]]);
+            let _ = tx.send(msg::HASH, &[&[0; 8], &[0; 8], &[0; 32]]);
         }),
         ("before every file", |tx| {
             let _ = tx.send(msg::BYE, &[]);
@@ -431,6 +436,151 @@ fn a_damaged_chunk_fails_the_file() {
     assert!(!t.0.join("out").exists());
 }
 
+/// The sink must not reveal hashes of existing files, nor confirm guesses byte by byte.
+#[test]
+fn a_source_cannot_probe_existing_files() {
+    let t = Tmp::new("probe");
+    std::fs::write(t.0.join("out"), b"top secret").unwrap();
+    let (d, a) = conns(1, true);
+    let dest = Dest::one(&t.0.join("out")).unwrap();
+    let o = SinkOpts { compare: true, ..sink_opts(false) };
+    let k = thread::spawn(move || run_sink(a, dest, o));
+    let (l, mut tx, mut rx) = open_link(d, true).unwrap();
+    tx[0].send(msg::LIST, &[&list_msg(false)]).unwrap();
+    for (id, size) in [(0u64, 1), (1, 9), (2, 11), (3, 10)] {
+        tx[0].send(msg::FILE, &[&file_msg(id, size, b"")]).unwrap();
+        let (ty, b) = next(&mut rx[0]);
+        // Only the exact size is compared, and then only a range is named, never a hash.
+        assert_eq!((ty, b.len()), (if size == 10 { msg::HAVE } else { msg::WANT }, 24), "{size}");
+    }
+    let id = 3u64.to_le_bytes();
+    tx[0].send(msg::HASH, &[&id, &[0; 8], blake3::hash(b"wrong guess").as_bytes()]).unwrap();
+    assert_eq!(next(&mut rx[0]).0, msg::WANT, "a wrong hash only makes it ask for the data");
+    drop((tx, rx, l));
+    assert!(k.join().unwrap().is_err());
+    assert_eq!(std::fs::read(t.0.join("out")).unwrap(), b"top secret");
+}
+
+#[test]
+fn a_source_cannot_choose_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    for preserve in [false, true] {
+        let t = Tmp::new("modes");
+        let root = t.0.join("dst");
+        std::fs::create_dir_all(root.join("mine")).unwrap();
+        std::fs::set_permissions(root.join("mine"), PermissionsExt::from_mode(0o700)).unwrap();
+        let (d, a) = conns(1, true);
+        let dest = Dest::tree(&root).unwrap();
+        let k = thread::spawn(move || run_sink(a, dest, SinkOpts { preserve, ..sink_opts(true) }));
+        let (_l, mut tx, mut rx) = open_link(d, true).unwrap();
+        let all = 0o7777u32;
+        tx[0].send(msg::LIST, &[&list_msg(true)]).unwrap();
+        let b = Enc::default().u64(0).u32(all).bytes(b"mine").0;
+        tx[0].send(msg::DIR, &[&b]).unwrap();
+        let b = Enc::default().u64(1).u64(0).u32(all).i64(0).u32(0).bytes(b"f").0;
+        tx[0].send(msg::FILE, &[&b]).unwrap();
+        tx[0].send(msg::FILE_END, &[&Enc::default().u64(1).u8(0).0]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(next(&mut rx[0]).1[8], msg::DONE_OK);
+        }
+        tx[0].send(msg::FILES_END, &[&2u64.to_le_bytes()]).unwrap();
+        tx[0].send(msg::BYE, &[]).unwrap();
+        assert_eq!(next(&mut rx[0]).0, msg::BYE);
+        k.join().unwrap().unwrap();
+        assert_eq!(mode(root.join("mine")), if preserve { 0o777 } else { 0o700 });
+        assert_eq!(mode(root.join("f")) & 0o7000, 0, "set-id bits are never copied");
+    }
+}
+
+#[test]
+fn unread_replies_do_not_pile_up() {
+    let t = Tmp::new("pile");
+    let (d, a) = conns(1, true);
+    for c in d.iter().chain(&a) {
+        tune(&c.sock, 64 * 1024);
+    }
+    let dest = Dest::tree(&t.0).unwrap();
+    let sink = thread::spawn(move || run_sink(a, dest, sink_opts(true)));
+    let mut raw = d[0].sock.try_clone().unwrap();
+    let (_l, mut tx, _rx) = open_link(d, true).unwrap();
+    let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let n = Arc::clone(&sent);
+    let peer = thread::spawn(move || {
+        tx[0].send(msg::LIST, &[&list_msg(true)]).unwrap();
+        // 4 KiB names that are refused, so each reply is about 2 KiB. Nobody reads them.
+        loop {
+            let b = Enc::default().u64(n.load(Ordering::Relaxed)).u32(0).bytes(&[b'n'; 4000]).0;
+            if tx[0].send(msg::DIR, &[&b]).is_err() {
+                return;
+            }
+            n.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    // Either the sink refuses more, or the kernel stops taking data. It must not go on.
+    let (mut last, mut since) = (0, Instant::now());
+    while !peer.is_finished() && since.elapsed() < Duration::from_secs(2) {
+        let now = sent.load(Ordering::Relaxed);
+        assert!(now < 20_000, "the sink keeps taking entries while nobody reads its replies");
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Read now, because a full buffer here would also hold back the hang-up.
+    let _ = raw.shutdown(std::net::Shutdown::Write);
+    let _ = std::io::copy(&mut raw, &mut std::io::sink());
+    peer.join().unwrap();
+    assert!(sink.join().unwrap().is_err());
+}
+
+/// A folder reaches the disk after its last file was confirmed, so only the goodbye counts.
+#[test]
+fn a_folder_without_a_goodbye_is_not_a_success() {
+    let t = Tmp::new("nobye");
+    std::fs::write(t.0.join("f"), b"").unwrap();
+    let (d, a) = conns(1, true);
+    let l = list(&t.0, true).unwrap();
+    let o = SourceOpts {
+        check: true,
+        rate: 0,
+        report: Report { agent: true, tree: true, crypt: true, ..Default::default() },
+    };
+    let k = thread::spawn(move || run_source(d, l, o));
+    let (_l, mut tx, mut rx) = open_link(a, true).unwrap();
+    for id in 0..2u64 {
+        let b = Enc::default().u64(id).u8(msg::DONE_OK).u64(0).0;
+        while !matches!(next(&mut rx[0]).0, msg::DIR | msg::FILE_END) {}
+        tx[0].send(msg::FILE_DONE, &[&b]).unwrap();
+    }
+    while next(&mut rx[0]).0 != msg::BYE {}
+    drop((tx, rx, _l));
+    assert!(k.join().unwrap().unwrap_err().retryable());
+}
+
+#[test]
+fn a_source_folder_swapped_for_a_link_is_not_read() {
+    let t = Tmp::new("srcswap");
+    let (src, dst, secret) = (t.0.join("src"), t.0.join("dst"), t.0.join("secret"));
+    std::fs::create_dir_all(src.join("a")).unwrap();
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(src.join("a/f"), b"public").unwrap();
+    let l = list(&src, true).unwrap();
+    std::fs::rename(src.join("a"), secret.join("a")).unwrap();
+    std::os::unix::fs::symlink(secret.join("a"), src.join("a")).unwrap();
+    let (d, a) = conns(1, true);
+    let dest = Dest::tree(&dst).unwrap();
+    let k = thread::spawn(move || run_sink(a, dest, sink_opts(true)));
+    let o = SourceOpts {
+        check: true,
+        rate: 0,
+        report: Report { agent: true, tree: true, crypt: true, ..Default::default() },
+    };
+    assert_eq!(run_source(d, l, o).unwrap_err().kind, Kind::Files);
+    assert!(k.join().unwrap().is_err());
+    assert!(!dst.join("a/f").exists());
+}
+
 #[test]
 fn a_huge_claimed_size_is_refused() {
     let t = Tmp::new("huge");
@@ -459,7 +609,6 @@ fn heavy_control_traffic_with_tiny_buffers_does_not_deadlock() {
     let k = thread::spawn(move || run_sink(a, dest, sink_opts(true)));
     let o = SourceOpts {
         check: true,
-        preserve: false,
         rate: 0,
         report: Report { agent: true, tree: true, crypt: true, ..Default::default() },
     };

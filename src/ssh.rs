@@ -86,7 +86,7 @@ pub(crate) fn finish_agent(
     transfer?;
     match st? {
         s if s.success() => Ok(()),
-        // Every file was confirmed, so only the ssh connection itself was lost.
+        // The other end said goodbye after its last work, so only the ssh connection itself was lost.
         s if s.code() == Some(255) => Ok(()),
         s => Err(exit_fail(role, s)),
     }
@@ -284,7 +284,11 @@ fn ssh_agent(
     pipe_stdout: bool,
 ) -> Result<SshAgent, Fail> {
     let mut cmd = Command::new("ssh");
-    cmd.arg(remote).arg(remote_cmd);
+    // ssh has no such limits by default, so a dead link could block a retry for hours.
+    cmd.args(["-o", "ConnectTimeout=30", "-o", "ServerAliveInterval=15"])
+        .args(["-o", "ServerAliveCountMax=4"])
+        .arg(remote)
+        .arg(remote_cmd);
     cmd.stdin(if key.is_some() {
         Stdio::piped()
     } else {

@@ -81,18 +81,26 @@ fn stray_connections_do_not_disturb_a_copy() {
 }
 
 #[test]
-fn a_flood_of_bad_handshakes_hits_the_cap() {
+fn a_flood_of_bad_connections_does_not_stop_a_copy() {
     let d = Scratch::new("flood");
     let mut c = bbx();
     c.args(["sink", "-l", "127.0.0.1:0", "-o"]).arg(d.path("out"));
     let l = listen(c);
+    std::fs::write(d.path("in"), b"x").unwrap();
     for _ in 0..40 {
-        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", l.port)) {
-            let _ = s.write_all(&[0xff; 64]);
-        }
+        TcpStream::connect(("127.0.0.1", l.port)).unwrap().write_all(&[0xff; 64]).unwrap();
     }
+    // More idle connections than may wait at once.
+    let _idle: Vec<_> =
+        (0..200).map(|_| TcpStream::connect(("127.0.0.1", l.port)).unwrap()).collect();
+    let o = run(bbx()
+        .args(["source", "-a", &format!("127.0.0.1:{}", l.port), "-k", &l.key, "-i"])
+        .arg(d.path("in"))
+        .stderr(Stdio::piped()));
+    assert!(o.status.success(), "{}", err(&o));
     let o = wait(l.child, 20);
-    assert!(!o.status.success() && err(&o).contains("rejected 32 connections"), "{}", err(&o));
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(err(&o).matches("sink rejected").count(), 10, "the rest is only counted");
 }
 
 #[test]
@@ -164,6 +172,40 @@ fn a_long_quiet_scan_keeps_the_session_alive() {
         .stderr(Stdio::piped()));
     assert!(o.status.success(), "{}", err(&o));
     assert!(wait(l.child, 20).status.success());
+}
+
+#[test]
+fn a_slow_remote_start_is_not_a_timeout() {
+    // Longer than the timeout, like a remote that lists a very large folder first.
+    let d = Scratch::new("slowstart");
+    let bin = fake_ssh(&d.0, "unset BBX_IO_TIMEOUT_SECS; sleep 3");
+    std::fs::write(d.path("in"), b"x").unwrap();
+    let mut c = cp(&bin);
+    let o = run(c
+        .env("BBX_IO_TIMEOUT_SECS", "1")
+        .arg(remote(&d.path("in")))
+        .arg(d.path("out")));
+    assert!(o.status.success(), "{}", err(&o));
+}
+
+#[test]
+fn local_settings_reach_the_remote_end() {
+    let d = Scratch::new("settings");
+    let bin = fake_ssh(&d.0, "unset BBX_ALLOW_CLEAR BBX_IO_TIMEOUT_SECS");
+    std::fs::write(d.path("in"), noise(200_000, 1)).unwrap();
+    let go = |clear: bool| {
+        let mut c = cp(&bin);
+        if clear {
+            c.env("BBX_ALLOW_CLEAR", "1");
+        }
+        // Slow enough that one side is quiet for longer than the timeout.
+        c.env("BBX_IO_TIMEOUT_SECS", "1").args(["-E", "-x", "60K"]);
+        run(c.arg(d.path("in")).arg(remote(&d.path("out"))))
+    };
+    let o = go(false);
+    assert!(!o.status.success() && err(&o).contains("cleartext"), "{}", err(&o));
+    let o = go(true);
+    assert!(o.status.success(), "{}", err(&o));
 }
 
 #[test]

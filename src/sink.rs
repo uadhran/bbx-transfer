@@ -1,10 +1,10 @@
 //! Receiving side of a session: says which chunks it already has, writes the rest to a
 //! kept partial file, and renames it into place once every chunk is accounted for.
 
-use crate::dest::{default_mode, set_meta, Dest, OpenMode, Partial, MAX_FILE};
+use crate::dest::{set_meta, umask, Dest, OpenMode, Partial, LOCKED, MAX_FILE};
 use crate::link::{open_link, Conn, Fail, Kind, Link, RecvHalf, SendHalf};
 use crate::msg::{self, printable, Dec, Enc};
-use crate::net::io_timeout;
+use crate::net::{io_timeout, PING_EVERY};
 use crate::progress::{Progress, Report};
 use crate::source::links_warning;
 use crate::util::{read_at_full, write_at_full, Pop, Queue};
@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 /// Threads that hash existing data and finish files.
 const POOL: usize = 8;
 /// More than the source ever leaves unconfirmed.
-const MAX_SLOTS: usize = 4096;
-/// Hashes per HAVE message. Small enough that sending starts early.
+const MAX_SLOTS: usize = 512;
+/// Chunks per HAVE message. Small enough that sending starts early.
 const HAVE_BATCH: usize = 64;
 const POLL: Duration = Duration::from_millis(100);
 /// New files up to this size in a folder are synced together at the end.
@@ -33,6 +33,8 @@ pub(crate) struct SinkOpts {
     /// Compare an existing destination too (`-A`).
     pub(crate) compare: bool,
     pub(crate) fresh: bool,
+    /// Apply the source's modes and times. Decided here, never by the source.
+    pub(crate) preserve: bool,
     /// Read the finished file back from disk before the rename.
     pub(crate) verify: bool,
     /// How long to wait for another session's lock on the partial file.
@@ -112,7 +114,6 @@ impl SlotState {
 }
 
 enum Job {
-    Dir { id: u64, rel: Vec<u8>, mode: u32 },
     Scan(Arc<Slot>),
     Finish(Arc<Slot>),
 }
@@ -127,16 +128,14 @@ struct Sink {
     slots: Mutex<HashMap<u64, Arc<Slot>>>,
     next_id: AtomicU64,
     listed: AtomicBool,
-    preserve: AtomicBool,
     hashed: AtomicBool,
-    dir_modes: Mutex<Vec<(Vec<u8>, u32)>>,
-    unsynced: AtomicBool,
+    dir_modes: Mutex<HashMap<Vec<u8>, u32>>,
     one_err: Mutex<String>,
     p: Progress,
 }
 
 pub(crate) fn run_sink(conns: Vec<Conn>, dest: Dest, o: SinkOpts) -> Result<(), Fail> {
-    default_mode(); // reads the umask before any thread creates files
+    umask(); // read before any thread creates files
     let (link, tx, rx) = open_link(conns, o.report.crypt)?;
     let s = Sink {
         dest,
@@ -146,10 +145,8 @@ pub(crate) fn run_sink(conns: Vec<Conn>, dest: Dest, o: SinkOpts) -> Result<(), 
         slots: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(0),
         listed: AtomicBool::new(false),
-        preserve: AtomicBool::new(false),
         hashed: AtomicBool::new(false),
-        dir_modes: Mutex::new(Vec::new()),
-        unsynced: AtomicBool::new(false),
+        dir_modes: Mutex::new(HashMap::new()),
         one_err: Mutex::new(String::new()),
         p: Progress::new(o.report),
         o,
@@ -173,6 +170,10 @@ pub(crate) fn run_sink(conns: Vec<Conn>, dest: Dest, o: SinkOpts) -> Result<(), 
         if !s.link.failed() && !s.complete() {
             s.link.fail(Fail::local("protocol error: source stopped before every file was done"));
         }
+        if !s.link.failed() {
+            // Before the goodbye, so the source hears about a failure and keep-alives go on.
+            s.run(|| s.settle_folder());
+        }
         s.jobs.close();
         if !s.link.failed() {
             s.out.push((msg::BYE, Vec::new()));
@@ -184,17 +185,6 @@ pub(crate) fn run_sink(conns: Vec<Conn>, dest: Dest, o: SinkOpts) -> Result<(), 
         s.p.stop();
         s.tell_kept();
         return Err(f);
-    }
-    // Deepest first, so a folder without write permission does not block its children.
-    let mut modes = s.dir_modes.into_inner().unwrap_or_else(|p| p.into_inner());
-    modes.sort_by(|a, b| b.0.cmp(&a.0));
-    for (rel, mode) in modes {
-        if let Err(e) = s.dest.set_dir_mode(&rel, mode) {
-            s.p.file(&printable(&rel), Some(&e));
-        }
-    }
-    if s.unsynced.load(Ordering::Acquire) {
-        s.dest.sync_all()?;
     }
     let failed = s.p.files_failed.load(Ordering::Relaxed);
     if failed > 0 && !s.o.report.tree {
@@ -221,6 +211,24 @@ impl Sink {
         self.slots.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Everything arrived: apply folder modes and write the whole folder to disk. Also when
+    /// nothing was new, because an earlier session may have broken off before this point.
+    fn settle_folder(&self) -> Result<(), Fail> {
+        if !self.o.report.tree {
+            return Ok(());
+        }
+        let modes = std::mem::take(&mut *self.dir_modes.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut modes: Vec<_> = modes.into_iter().collect();
+        // Deepest first, so a folder without write permission does not block its children.
+        modes.sort_by(|a, b| b.0.cmp(&a.0));
+        for (rel, mode) in modes {
+            self.dest
+                .set_dir_mode(&rel, mode)
+                .map_err(|e| Fail::local(format!("{}: {e}", printable(&rel))))?;
+        }
+        Ok(self.dest.sync_all()?)
+    }
+
     fn complete(&self) -> bool {
         self.listed.load(Ordering::Acquire) && self.slots().is_empty()
     }
@@ -228,7 +236,7 @@ impl Sink {
     /// The only thread that writes to the source. Also keep-alives and progress.
     fn write_control(&self, mut tx: SendHalf) {
         let _g = self.link.guard();
-        let every = (io_timeout() / 3).min(Duration::from_secs(10));
+        let every = (io_timeout() / 3).min(PING_EVERY);
         let mut sent = Instant::now();
         let mut ticked = Instant::now();
         loop {
@@ -242,6 +250,12 @@ impl Sink {
             }
             let r = match self.out.pop(POLL) {
                 Pop::Item((ty, body)) => {
+                    if ty == msg::FILE_DONE {
+                        // Only now, so a peer that does not read cannot make the queue grow.
+                        if let Ok(id) = Dec(&body).u64() {
+                            self.slots().remove(&id);
+                        }
+                    }
                     let r = tx.send(ty, &[&body]);
                     if ty == msg::BYE {
                         return; // every file is done, so the result no longer matters
@@ -286,9 +300,9 @@ impl Sink {
                     let (id, idx) = (d.u64()?, d.u64()?);
                     self.chunk_end(cur.take(), id, idx, d.rest())?;
                 }
-                msg::MATCH => {
+                msg::HASH => {
                     let (id, idx) = (d.u64()?, d.u64()?);
-                    self.matched(id, idx)?;
+                    self.compare(id, idx, d.take(32)?)?;
                 }
                 msg::FILE_END => {
                     let (id, status) = (d.u64()?, d.u8()?);
@@ -310,7 +324,8 @@ impl Sink {
                     let rel = d.rest().to_vec();
                     let shown = printable(&rel);
                     self.add_slot(id, rel.clone(), shown, 0, 0, (0, 0))?;
-                    self.jobs.push(Job::Dir { id, rel, mode });
+                    // Here and not in the pool, so parents are created before their children.
+                    self.dir(id, rel, mode);
                 }
                 msg::SKIP => {
                     let (kind, n) = (d.u8()?, d.u32()? as usize);
@@ -353,7 +368,6 @@ impl Sink {
             return Err(Fail::local("source did not enable BLAKE3 (use -c there, or -C here)"));
         }
         self.hashed.store(hashed, Ordering::Release);
-        self.preserve.store(flags & msg::LIST_PRESERVE != 0, Ordering::Release);
         self.p.begin(bytes);
         if links > 0 {
             self.p.say(&links_warning(links));
@@ -446,7 +460,7 @@ impl Sink {
             return Err(Fail::local("protocol error: chunk not aligned"));
         }
         let idx = off / CHUNK as u64;
-        let dropped = Incoming { id, idx, off, end: off + CHUNK as u64, to: None, hasher: None };
+        let dropped = Incoming { id, idx, off, end: off.saturating_add(CHUNK as u64), to: None, hasher: None };
         let Some(slot) = self.slot(id)? else { return Ok(dropped) };
         if !slot.ready.load(Ordering::Acquire) || idx >= slot.chunks() {
             return Err(Fail::local("protocol error: data was not asked for"));
@@ -523,15 +537,23 @@ impl Sink {
         Ok(())
     }
 
-    fn matched(&self, id: u64, idx: u64) -> Result<(), Fail> {
+    /// The source's hash of a chunk we have. The comparison happens here, so our own hashes,
+    /// and with them the content of existing files, are never sent.
+    fn compare(&self, id: u64, idx: u64, hash: &[u8]) -> Result<(), Fail> {
         let Some(slot) = self.slot(id)? else { return Ok(()) };
         let mut st = slot.lock();
         if slot.dead() {
             return Ok(());
         }
         let Some(offer) = st.offers.get(&idx).copied().filter(|_| !st.has(idx)) else {
-            return Err(Fail::local("protocol error: match for a chunk that was not offered"));
+            return Err(Fail::local("protocol error: hash for a chunk that was not offered"));
         };
+        if offer.hash != hash {
+            st.offers.remove(&idx);
+            self.want(&slot, idx, idx + 1);
+            return Ok(());
+        }
+        self.out.push((msg::MATCH, Enc::default().u64(id).u64(idx).0));
         st.settle(idx);
         let n = slot.chunk_len(idx) as u64;
         st.reused += n;
@@ -554,13 +576,16 @@ impl Sink {
     }
 
     fn done(&self, id: u64, status: u8, reused: u64, why: &str) {
-        self.slots().remove(&id);
         self.out
             .push((msg::FILE_DONE, Enc::default().u64(id).u8(status).u64(reused).text(why).0));
     }
 
     /// Give up on one file. Its partial stays for the next run.
     fn fail_slot(&self, slot: &Arc<Slot>, why: &str) {
+        // During a retry the previous session may still hold the lock, so try again later.
+        if !self.o.lock_wait.is_zero() && why.starts_with(LOCKED) {
+            return self.link.fail(Fail::net(why));
+        }
         if slot.dead.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -582,7 +607,6 @@ impl Sink {
                 return Ok(());
             }
             match self.jobs.pop(POLL) {
-                Pop::Item(Job::Dir { id, rel, mode }) => self.dir(id, rel, mode),
                 Pop::Item(Job::Scan(s)) => {
                     if let Err(e) = self.scan(&s) {
                         self.pool_failed(&s, &e);
@@ -610,10 +634,10 @@ impl Sink {
     }
 
     fn dir(&self, id: u64, rel: Vec<u8>, mode: u32) {
-        match self.dest.make_dir(&rel) {
+        match self.dest.make_dir(&rel, mode, self.o.preserve) {
             Ok(()) => {
-                if self.preserve.load(Ordering::Acquire) {
-                    self.dir_modes.lock().unwrap_or_else(|p| p.into_inner()).push((rel, mode));
+                if self.o.preserve {
+                    self.dir_modes.lock().unwrap_or_else(|p| p.into_inner()).insert(rel, mode);
                 }
                 self.done(id, msg::DONE_OK, 0, "");
             }
@@ -624,7 +648,7 @@ impl Sink {
         }
     }
 
-    /// Tell the source which chunks are missing, and the hashes of those that are not.
+    /// Tell the source which chunks are missing, and which it should send a hash for.
     fn scan(&self, slot: &Arc<Slot>) -> Result<(), String> {
         let n = slot.chunks();
         let mut work = None;
@@ -632,7 +656,7 @@ impl Sink {
         if let Some(spot) = self.dest.spot(&slot.rel, false)? {
             spot.check_replaceable()?;
             if self.o.compare {
-                old = spot.open_existing();
+                old = spot.open_existing()?;
             }
             let p = Partial::open(spot, OpenMode::Existing, self.o.fresh, self.o.lock_wait, || {
                 self.link.failed()
@@ -657,7 +681,7 @@ impl Sink {
 
         let mut buf = vec![0u8; if work.is_some() || old.is_some() { CHUNK } else { 0 }];
         let mut missing: Option<u64> = None;
-        let mut batch: (u64, Vec<u8>) = (0, Vec::new());
+        let mut batch = (0u64, 0usize); // first chunk and count
         // First chunk of the partial that holds written data, looked up again once passed.
         let mut data_at = work.as_ref().map(|w| chunk_of(w.next_data(0)));
         let mut idx = 0;
@@ -676,7 +700,10 @@ impl Sink {
             let from = if next_data == idx {
                 work.as_ref().map(|w| (&w.file, false))
             } else {
-                old.as_ref().filter(|_| end <= old_len).map(|f| (&**f, true))
+                // Whole chunks only, or the exact end. Otherwise a source could announce one
+                // byte more each time and guess an existing file byte by byte.
+                let usable = end <= old_len && (len == CHUNK || end == old_len);
+                old.as_ref().filter(|_| usable).map(|f| (&**f, true))
             };
             let Some((file, is_old)) = from else {
                 self.flush_have(slot, &mut batch);
@@ -692,11 +719,11 @@ impl Sink {
                 .map_err(|e| format!("read existing data: {e}"))?;
             let hash = *blake3::hash(&buf[..len]).as_bytes();
             slot.lock().offers.insert(idx, Offer { hash, old: is_old });
-            if batch.1.is_empty() {
+            if batch.1 == 0 {
                 batch.0 = idx;
             }
-            batch.1.extend_from_slice(&hash);
-            if batch.1.len() == HAVE_BATCH * 32 {
+            batch.1 += 1;
+            if batch.1 == HAVE_BATCH {
                 self.flush_have(slot, &mut batch);
             }
             idx += 1;
@@ -715,25 +742,24 @@ impl Sink {
         self.out.push((msg::WANT, Enc::default().u64(slot.id).u64(first).u64(end - first).0));
     }
 
-    fn flush_have(&self, slot: &Slot, batch: &mut (u64, Vec<u8>)) {
-        if !batch.1.is_empty() {
-            let body = Enc::default().u64(slot.id).u64(batch.0).bytes(&batch.1).0;
+    fn flush_have(&self, slot: &Slot, batch: &mut (u64, usize)) {
+        if batch.1 > 0 {
+            let body = Enc::default().u64(slot.id).u64(batch.0).u64(batch.1 as u64).0;
             self.out.push((msg::HAVE, body));
-            batch.1.clear();
+            batch.1 = 0;
         }
     }
 
     /// Every chunk is settled: complete the partial and move it into place.
     fn finish(&self, slot: &Arc<Slot>) -> Result<u8, String> {
-        let mtime = self.preserve.load(Ordering::Acquire).then_some(slot.mtime);
-        let mode = if mtime.is_some() { slot.mode } else { default_mode() };
+        let mtime = self.o.preserve.then_some(slot.mtime);
         let mut st = slot.lock();
         let old = st.old.take();
         if let Some(f) = &old {
             let same = f.metadata().map_err(|e| e.to_string())?.len() == slot.size;
             if same && st.from_old.len() as u64 == slot.chunks() {
                 if mtime.is_some() {
-                    set_meta(f, mode, mtime)?;
+                    set_meta(f, slot.mode, mtime)?;
                 }
                 if let Some(w) = st.work.take() {
                     w.remove();
@@ -773,12 +799,9 @@ impl Sink {
             }
         }
         // A sync per small file would dominate a folder of them.
-        let lazy = self.o.report.tree && slot.size <= LAZY_SYNC_MAX;
-        work.finish(mode, mtime, lazy)?;
-        if lazy {
-            self.unsynced.store(true, Ordering::Release);
-        }
-        if !self.o.report.tree {
+        let covered = self.o.report.tree && self.dest.same_fs(&work.file);
+        work.finish(slot.mode, mtime, covered && slot.size <= LAZY_SYNC_MAX)?;
+        if !covered {
             work.sync_dir();
         }
         st.work = None;

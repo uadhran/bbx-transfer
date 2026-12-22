@@ -41,6 +41,7 @@ pub(crate) fn sink_opts(f: &Flags, name: &str) -> SinkOpts {
         check: f.check,
         compare: f.compare,
         fresh: f.fresh,
+        preserve: f.preserve,
         verify: f.verify,
         lock_wait: Duration::from_secs(f.lock_wait),
         name: name.to_string(),
@@ -49,7 +50,7 @@ pub(crate) fn sink_opts(f: &Flags, name: &str) -> SinkOpts {
 }
 
 pub(crate) fn source_opts(f: &Flags) -> SourceOpts {
-    SourceOpts { check: f.check, preserve: f.preserve, rate: f.rate, report: report(f) }
+    SourceOpts { check: f.check, rate: f.rate, report: report(f) }
 }
 
 pub(crate) fn open_dest(path: &str, tree: bool) -> Result<Dest, String> {
@@ -57,6 +58,30 @@ pub(crate) fn open_dest(path: &str, tree: bool) -> Result<Dest, String> {
         Dest::tree(Path::new(path))
     } else {
         Dest::one(Path::new(path))
+    }
+}
+
+/// Settings from `bbx cp`, and as many open files as the system allows.
+fn prepare(f: &Flags) {
+    // SAFETY: no other thread exists yet.
+    unsafe {
+        if f.io_timeout > 0 {
+            std::env::set_var("BBX_IO_TIMEOUT_SECS", f.io_timeout.to_string());
+        }
+        if f.allow_clear {
+            std::env::set_var("BBX_ALLOW_CLEAR", "1");
+        }
+    }
+    // SAFETY: plain out and in parameters. Failure leaves the old limit, which is enough.
+    unsafe {
+        let mut r: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
+            let want = r.rlim_max.min(8192);
+            if r.rlim_cur < want {
+                r.rlim_cur = want;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+            }
+        }
     }
 }
 
@@ -86,7 +111,7 @@ fn connect(f: &Flags, source: bool) -> Result<Vec<Conn>, Fail> {
             if !f.crypt {
                 cleartext_allowed(a)?;
             }
-            let psk = key.ok_or("a session key is needed: -k KEY, from the KEY line of the other end")?;
+            let psk = key.ok_or("a session key is needed: set BBX_KEY to the KEY line of the other end")?;
             dial_streams(a, f.wnd, hello(source), &psk)
         }
         _ => Err(Fail::local(format!("{role} needs exactly one of -l ADDR or -a ADDR"))),
@@ -100,6 +125,7 @@ fn quiet(f: &Flags, r: Result<(), Fail>) -> Result<(), Error> {
 
 pub fn cmd_sink(args: &[String]) -> Result<(), Error> {
     let f = parse_flags(args)?;
+    prepare(&f);
     let out = f.output.clone().ok_or_else(|| "sink needs -o FILE".to_string())?;
     let dest = open_dest(&out, f.recurse)?;
     let conns = connect(&f, false)?;
@@ -108,6 +134,10 @@ pub fn cmd_sink(args: &[String]) -> Result<(), Error> {
 
 pub fn cmd_source(args: &[String]) -> Result<(), Error> {
     let f = parse_flags(args)?;
+    prepare(&f);
+    if f.preserve {
+        return Err("--preserve belongs to the sink, which decides about modes".to_string().into());
+    }
     let input = f.input.clone().ok_or_else(|| "source needs -i FILE".to_string())?;
     let listing = list(Path::new(&input), f.recurse)?;
     let conns = connect(&f, true)?;
@@ -116,6 +146,7 @@ pub fn cmd_source(args: &[String]) -> Result<(), Error> {
 
 pub fn cmd_cp(args: &[String]) -> Result<(), Error> {
     let mut f = parse_flags(args)?;
+    prepare(&f);
     if f.key_stdin || f.agent {
         return Err("--key-stdin and --proto are only for sink and source".to_string().into());
     }
@@ -203,7 +234,7 @@ fn read_key_stdin() -> Result<[u8; 32], String> {
     let fd = libc::STDIN_FILENO;
     let mut buf = [0u8; 65];
     let mut n = 0usize;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while n < buf.len() && !buf[..n].contains(&b'\n') {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {

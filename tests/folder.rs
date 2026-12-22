@@ -115,6 +115,77 @@ fn one_bad_file_does_not_stop_the_rest() {
 }
 
 #[test]
+fn private_files_and_folders_stay_private() {
+    let d = Scratch::new("private");
+    let bin = fake_ssh(&d.0, "umask 022");
+    let src = d.path("src");
+    std::fs::create_dir_all(src.join("priv")).unwrap();
+    let chmod = |p: &std::path::Path, m| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    let mode = |p: std::path::PathBuf| std::fs::metadata(p).unwrap().mode() & 0o777;
+    for f in ["key", "priv/a", "run.sh", "replaced"] {
+        std::fs::write(src.join(f), f).unwrap();
+        chmod(&src.join(f), 0o644);
+    }
+    chmod(&src.join("key"), 0o600);
+    chmod(&src.join("run.sh"), 0o755);
+    chmod(&src.join("priv"), 0o700);
+    chmod(&src, 0o750);
+    for flag in ["-r", "--preserve"] {
+        let dst = d.path(&format!("dst{flag}"));
+        let o = run(cp(&bin).args(["-r", flag]).arg(&src).arg(remote(&dst)));
+        assert!(o.status.success(), "{}", err(&o));
+        let got = ["", "priv", "key", "priv/a", "run.sh"].map(|p| mode(dst.join(p)));
+        assert_eq!(got, [0o750, 0o700, 0o600, 0o644, 0o755], "{flag}");
+        // A replaced file keeps its own mode, unless the source's was asked for.
+        chmod(&dst.join("replaced"), 0o600);
+        let o = run(cp(&bin).args(["-r", flag]).arg(&src).arg(remote(&dst)));
+        assert!(o.status.success(), "{}", err(&o));
+        assert_eq!(mode(dst.join("replaced")), if flag == "-r" { 0o600 } else { 0o644 });
+    }
+}
+
+#[test]
+fn a_failed_start_leaves_no_folder_and_links_are_not_followed() {
+    let d = Scratch::new("root");
+    std::fs::create_dir(d.path("real")).unwrap();
+    std::fs::write(d.path("in"), b"x").unwrap();
+    symlink(d.path("real"), d.path("link")).unwrap();
+    let sink = |out: &str| {
+        run(bbx()
+            .args(["sink", "-r", "-l", "127.0.0.1:0", "-o", out])
+            .env("BBX_IO_TIMEOUT_SECS", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped()))
+    };
+    for p in ["link", "link/"] {
+        let o = sink(d.path(p).to_str().unwrap());
+        assert!(err(&o).contains("destination is a symlink"), "{}", err(&o));
+    }
+    let o = sink(d.path("link/.").to_str().unwrap());
+    assert!(err(&o).contains("accept timed out"), "{}", err(&o));
+    let o = sink(d.path("new").to_str().unwrap());
+    assert!(!o.status.success() && !d.path("new").exists(), "{}", err(&o));
+}
+
+#[test]
+fn large_folders_fit_the_usual_open_file_limit() {
+    let d = Scratch::new("fds");
+    let bin = fake_ssh(&d.0, "ulimit -n 1024");
+    let (src, dst) = (d.path("src"), d.path("dst"));
+    std::fs::create_dir(&src).unwrap();
+    for i in 0..3000 {
+        std::fs::write(src.join(format!("f{i}")), format!("{i:0>3000}")).unwrap();
+    }
+    for flag in ["-r", "-A"] {
+        let o = run(cp(&bin).args(["-r", "-s", "64", flag]).arg(&src).arg(remote(&dst)));
+        assert!(o.status.success(), "{flag}: {}", err(&o));
+    }
+    assert!(tree(&src) == tree(&dst));
+}
+
+#[test]
 fn rerun_with_compare_skips_finished_files() {
     let d = Scratch::new("rerun");
     let bin = fake_ssh(&d.0, "");

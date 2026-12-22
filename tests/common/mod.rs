@@ -162,7 +162,7 @@ pub fn fake_ssh(dir: &Path, prelude: &str) -> PathBuf {
     std::fs::create_dir_all(&bin).unwrap();
     let ssh = bin.join("ssh");
     let script = format!(
-        "#!/bin/sh\nshift\nexport SSH_CONNECTION='127.0.0.1 1 127.0.0.1 22'\n{prelude}\nexec sh -c \"$1\"\n"
+        "#!/bin/sh\nwhile [ \"$1\" = -o ]; do shift 2; done\nshift\nexport SSH_CONNECTION='127.0.0.1 1 127.0.0.1 22'\n{prelude}\nexec sh -c \"$1\"\n"
     );
     std::fs::write(&ssh, script).unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();

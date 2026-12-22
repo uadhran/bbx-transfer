@@ -229,13 +229,15 @@ fn planted_and_busy_partials_are_refused() {
 fn retry_reconnects_and_resumes() {
     for push in [true, false] {
         let d = Scratch::new("retry");
-        // The first remote agent is killed partway, like a dropped connection.
+        // The first remote agent is killed partway, like a dropped connection. The second
+        // does not start, as when the network is still down.
         let bin = fake_ssh(
             &d.0,
             &format!(
                 "if mkdir '{0}/first' 2>/dev/null; then exec 3<&0; sh -c \"$1\" <&3 & p=$!; \
                  while [ ! -e '{0}/cut' ]; do sleep 0.05; done; \
-                 pkill -9 -P $p; kill -9 $p; exit 255; fi",
+                 pkill -9 -P $p; kill -9 $p; exit 255; fi; \
+                 if mkdir '{0}/second' 2>/dev/null; then exit 1; fi",
                 d.0.display()
             ),
         );
@@ -261,7 +263,7 @@ fn retry_reconnects_and_resumes() {
         std::fs::write(d.path("cut"), b"").unwrap();
         let o = wait(c, 60);
         assert!(o.status.success(), "push={push}: {}", err(&o));
-        assert!(err(&o).contains("retry 1 of 2"), "{}", err(&o));
+        assert!(err(&o).contains("retry 2 of 2"), "{}", err(&o));
         assert!(reused(&err(&o)) >= 2 * MIB as u64, "{}", err(&o));
         assert!(std::fs::read(&src).unwrap() == std::fs::read(&dst).unwrap());
     }

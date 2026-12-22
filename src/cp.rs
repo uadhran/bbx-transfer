@@ -14,6 +14,14 @@ use crate::PROTO;
 use std::path::Path;
 use std::time::Duration;
 
+/// How far a session came.
+#[derive(PartialEq, Clone, Copy)]
+enum Stage {
+    Local,
+    Setup,
+    Up,
+}
+
 const MAX_RETRY_WAIT: u64 = 60;
 
 /// Copy between `local` and `remote:rpath`. `push` sends the local side.
@@ -26,12 +34,20 @@ pub(crate) fn cp(f: &Flags, push: bool, remote: &str, rpath: &str, local: &str) 
     let mut attempt = 0;
     let mut worked = false;
     loop {
-        let e = match session(&f, push, remote, rpath, local, &mut worked) {
+        let mut stage = Stage::Local;
+        let e = match session(&f, push, remote, rpath, local, &mut stage) {
             Ok(()) => return Ok(()),
             Err(e) => e,
         };
         // A connection that never worked is a setup problem that waiting will not fix.
-        if !worked || !e.retryable() {
+        // Once it has worked, the settings are right and any setup failure is the network.
+        let again = match stage {
+            Stage::Local => false,
+            Stage::Setup => worked,
+            Stage::Up => e.retryable(),
+        };
+        worked |= stage == Stage::Up;
+        if !again {
             return Err(e);
         }
         if attempt >= f.retry {
@@ -43,8 +59,8 @@ pub(crate) fn cp(f: &Flags, push: bool, remote: &str, rpath: &str, local: &str) 
         std::thread::sleep(Duration::from_secs(wait));
         wait = (wait * 2).min(MAX_RETRY_WAIT);
         f.fresh = false;
-        // Files that finished before the break are compared, not sent again.
-        f.compare |= f.recurse;
+        // What finished before the break is compared, not sent again.
+        f.compare = true;
         // The other end may not have noticed the break yet and still hold the lock.
         f.lock_wait = io_timeout().as_secs() + 10;
     }
@@ -66,6 +82,7 @@ fn agent_command(f: &Flags, push: bool, rpath: &str, addr: &str, listen: bool) -
         c += &format!(" -a {}", shell_quote(addr));
     }
     c += &format!(" {path_flag} {} -s {} -w {}", shell_quote(rpath), f.streams, f.wnd);
+    c += &format!(" --io-timeout {}", io_timeout().as_secs());
     let mut flag = |on: bool, s: &str| {
         if on {
             c.push(' ');
@@ -75,7 +92,8 @@ fn agent_command(f: &Flags, push: bool, rpath: &str, addr: &str, listen: bool) -
     flag(!f.check, "-C");
     flag(!f.crypt, "-E");
     flag(f.recurse, "-r");
-    flag(f.preserve && !push, "--preserve");
+    flag(f.preserve && push, "--preserve");
+    flag(!f.crypt && cleartext_allowed("0.0.0.0").is_ok(), "--allow-clear");
     flag(f.compare && push, "-A");
     flag(f.fresh && push, "--fresh");
     flag(f.verify && push, "--verify");
@@ -91,14 +109,14 @@ fn peer_prefix() -> &'static str {
     }
 }
 
-/// One connection's worth of work. `worked` is set once the streams are up.
+/// One connection's worth of work.
 fn session(
     f: &Flags,
     push: bool,
     remote: &str,
     rpath: &str,
     local: &str,
-    worked: &mut bool,
+    stage: &mut Stage,
 ) -> Result<(), Fail> {
     // Local problems first: no point in starting ssh for a missing file.
     let run: Box<dyn FnOnce(Vec<Conn>) -> Result<(), Fail>> = if push {
@@ -106,13 +124,11 @@ fn session(
         let o = source_opts(f);
         Box::new(move |c| run_source(c, listing, o))
     } else {
-        if f.recurse && is_symlink(local) {
-            return Err(Fail::local(format!("destination is a symlink (refused): {local}")));
-        }
         let dest = open_dest(local, f.recurse)?;
         let o = sink_opts(f, local);
         Box::new(move |c| run_sink(c, dest, o))
     };
+    *stage = Stage::Setup;
     let key = f.key.unwrap_or_else(random32);
     // Push dials the remote and pull listens here, unless -z swaps that.
     let we_dial = push != f.reverse;
@@ -137,7 +153,7 @@ fn session(
         let addr = format!("{host}:{port}");
         say(&format!("via {addr}"));
         let r = dial_streams(&addr, f.wnd, hello, &key).and_then(|c| {
-            *worked = true;
+            *stage = Stage::Up;
             run(c)
         });
         finish_agent(&mut agent, r, role)
@@ -162,7 +178,7 @@ fn session(
         };
         drop(listener);
         let r = r.and_then(|c| {
-            *worked = true;
+            *stage = Stage::Up;
             run(c)
         });
         finish_agent(&mut agent, r, role)
@@ -175,8 +191,4 @@ fn role_here(push: bool) -> &'static str {
     } else {
         "sink"
     }
-}
-
-fn is_symlink(path: &str) -> bool {
-    std::fs::symlink_metadata(path.trim_end_matches('/')).is_ok_and(|m| m.is_symlink())
 }

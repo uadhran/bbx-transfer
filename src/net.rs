@@ -2,6 +2,7 @@
 
 use crate::link::{handshake_accept, handshake_dial, random32, Conn, Fail, Hello};
 use crate::{CONNECT_TIMEOUT, IO_TIMEOUT_SECS};
+use std::collections::VecDeque;
 use std::env;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -220,9 +221,12 @@ pub(crate) fn io_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Per read. Handshakes run in parallel, so a silent connection holds nobody up.
+/// For the whole handshake. They run in parallel, so a silent connection holds nobody up.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_HANDSHAKE_REJECTS: u32 = 32;
+/// Often, because the other end may have a much shorter timeout.
+pub(crate) const PING_EVERY: Duration = Duration::from_secs(2);
+/// Rejections printed one by one. Later ones, such as from a port scan, are only counted.
+const REJECTS_SHOWN: u32 = 10;
 /// How often the accept loop looks at finished handshakes and the SSH child.
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 /// Handshakes running at once, so idle connections cannot pile up threads.
@@ -260,6 +264,7 @@ fn resolve(addr: &str) -> Result<Vec<SocketAddr>, Fail> {
                 Ok(v)
             }
         }
+        // Not permanent during a retry: name lookups fail while the network is down.
         Err(e) => Err(Fail::local(format!("{addr}: {e}"))),
     }
 }
@@ -448,17 +453,15 @@ fn note_reject(
     reason: &str,
     rejected: &mut u32,
     last: &mut String,
-) -> Result<(), String> {
-    eprintln!("bbx: {role} rejected {ip}: {reason}");
+) {
     *rejected += 1;
-    *last = format!("{ip}: {reason}");
-    if *rejected >= MAX_HANDSHAKE_REJECTS {
-        Err(format!(
-            "{role} rejected {MAX_HANDSHAKE_REJECTS} connections; last {last}"
-        ))
-    } else {
-        Ok(())
+    if *rejected <= REJECTS_SHOWN {
+        eprintln!("bbx: {role} rejected {ip}: {reason}");
     }
+    if *rejected == REJECTS_SHOWN {
+        eprintln!("bbx: {role}: further rejections are not shown");
+    }
+    *last = format!("{ip}: {reason}");
 }
 
 fn deadline_err(role: &str, filled: usize, streams: usize, rejected: u32) -> String {
@@ -473,7 +476,7 @@ fn would_block(e: &std::io::Error) -> bool {
 }
 
 /// A finished handshake: the connection, its stream id and the dialer's session.
-type Handshake = (IpAddr, Result<(Conn, usize, [u8; 32]), Fail>);
+type Handshake = (u64, IpAddr, Result<(Conn, usize, [u8; 32]), Fail>);
 
 /// Collect one authenticated connection per stream. Bad connections are dropped, not fatal.
 pub(crate) fn accept_streams(
@@ -484,7 +487,7 @@ pub(crate) fn accept_streams(
     psk: &[u8; 32],
     mut agent_gone: Option<&mut dyn FnMut() -> Option<Fail>>,
 ) -> Result<Vec<Conn>, Fail> {
-    let deadline = Instant::now() + io_timeout();
+    let mut deadline = Instant::now() + io_timeout();
     let allow = peer_allowlist()?;
     let session = random32();
     let mut slots: Vec<Option<Conn>> = (0..h.streams).map(|_| None).collect();
@@ -492,12 +495,14 @@ pub(crate) fn accept_streams(
     let mut rejected = 0u32;
     let mut last = String::new();
     let mut dialer: Option<[u8; 32]> = None;
-    let mut pending = 0usize;
+    // Oldest first. When full, the oldest makes room, so idle connections cannot block real ones.
+    let mut pending: VecDeque<(u64, TcpStream)> = VecDeque::new();
+    let mut next = 0u64;
     let (tx, rx) = mpsc::channel::<Handshake>();
     set_accept_timeout(listener, ACCEPT_POLL);
     while filled < h.streams {
-        while let Ok((ip, r)) = rx.try_recv() {
-            pending -= 1;
+        while let Ok((n, ip, r)) = rx.try_recv() {
+            pending.retain(|p| p.0 != n);
             let reason = match r {
                 Err(f) => f.msg,
                 Ok((conn, id, from)) => {
@@ -512,7 +517,7 @@ pub(crate) fn accept_streams(
                     }
                 }
             };
-            note_reject(role, ip, &reason, &mut rejected, &mut last)?;
+            note_reject(role, ip, &reason, &mut rejected, &mut last);
         }
         if filled == h.streams {
             break;
@@ -525,12 +530,17 @@ pub(crate) fn accept_streams(
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if would_block(&e) => {
                 // Only when idle: a queued connection or handshake must be taken first.
-                if pending == 0 {
+                if pending.is_empty() {
                     if let Some(mut f) = agent_gone.as_mut().and_then(|gone| gone()) {
                         if !last.is_empty() {
                             f.msg = format!("{}; last {last}", f.msg);
                         }
                         return Err(f);
+                    }
+                    // The remote end may still be listing a large folder. While it runs, only
+                    // it can say that nothing will come.
+                    if agent_gone.is_some() && filled == 0 {
+                        deadline = Instant::now() + io_timeout();
                     }
                     if slots.iter().flatten().any(|c| hung_up(&c.sock)) {
                         let mut m = format!("peer left with {filled}/{} streams open", h.streams);
@@ -549,17 +559,22 @@ pub(crate) fn accept_streams(
             let reason = format!(
                 "not in peer allowlist (set BBX_PEER_ALLOW=any, or add {ip} to BBX_PEER_ALLOW)"
             );
-            note_reject(role, ip, &reason, &mut rejected, &mut last)?;
+            note_reject(role, ip, &reason, &mut rejected, &mut last);
             continue;
         }
-        if pending >= MAX_PENDING {
-            continue;
+        let Ok(handle) = s.try_clone() else { continue };
+        if pending.len() >= MAX_PENDING {
+            if let Some((_, old)) = pending.pop_front() {
+                let _ = old.shutdown(std::net::Shutdown::Both);
+            }
         }
-        pending += 1;
+        next += 1;
+        let n = next;
+        pending.push_back((n, handle));
         tune(&s, wnd);
         let (tx, psk) = (tx.clone(), *psk);
         thread::spawn(move || {
-            let _ = tx.send((ip, handshake_accept(s, h, &psk, &session)));
+            let _ = tx.send((n, ip, handshake_accept(s, h, &psk, &session)));
         });
     }
     Ok(slots.into_iter().map(|s| s.expect("filled")).collect())

@@ -4,12 +4,13 @@
 //! `O_NOFOLLOW`, so neither `..` nor a symlink can lead outside the destination folder.
 
 use crate::msg::MAX_PATH;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,9 @@ const SUFFIX: &[u8] = b".bbx.partial";
 const NAME_MAX: usize = 255;
 /// Bounds the per-chunk bookkeeping a hostile peer can ask for.
 pub(crate) const MAX_FILE: u64 = 1 << 50;
+
+/// Start of the error for a partial file that another run holds.
+pub(crate) const LOCKED: &str = "another bbx is writing this destination";
 
 pub(crate) type Dir = Arc<OwnedFd>;
 
@@ -28,7 +32,7 @@ fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
     }
 }
 
-fn openat(dir: &OwnedFd, name: &CStr, flags: libc::c_int, mode: libc::c_uint) -> io::Result<OwnedFd> {
+pub(crate) fn openat(dir: &OwnedFd, name: &CStr, flags: libc::c_int, mode: libc::c_uint) -> io::Result<OwnedFd> {
     loop {
         // SAFETY: valid fd and NUL-terminated name; the returned fd is owned by nobody else.
         let r = cvt(unsafe {
@@ -42,16 +46,16 @@ fn openat(dir: &OwnedFd, name: &CStr, flags: libc::c_int, mode: libc::c_uint) ->
     }
 }
 
-fn open_dir(path: &Path) -> io::Result<Dir> {
+pub(crate) fn open_dir(path: &Path, extra: libc::c_int) -> io::Result<Dir> {
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY)
+        .custom_flags(libc::O_DIRECTORY | extra)
         .open(path)?;
     Ok(Arc::new(f.into()))
 }
 
-fn stat_fd(f: &File) -> io::Result<libc::stat> {
+pub(crate) fn stat_fd(f: &File) -> io::Result<libc::stat> {
     // SAFETY: zeroed stat is a valid out-buffer for fstat.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     cvt(unsafe { libc::fstat(f.as_raw_fd(), &mut st) })?;
@@ -59,7 +63,7 @@ fn stat_fd(f: &File) -> io::Result<libc::stat> {
 }
 
 /// `lstat` relative to a folder. `None` when it does not exist.
-fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<Option<libc::stat>> {
+pub(crate) fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<Option<libc::stat>> {
     // SAFETY: as above.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let r = cvt(unsafe {
@@ -72,12 +76,54 @@ fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<Option<libc::stat>> {
     }
 }
 
-fn is_type(st: &libc::stat, t: libc::mode_t) -> bool {
+pub(crate) fn is_type(st: &libc::stat, t: libc::mode_t) -> bool {
     st.st_mode & libc::S_IFMT == t
 }
 
-/// Default mode for new files, read once. `umask` can only be read by setting it.
-pub(crate) fn default_mode() -> u32 {
+/// Names in an open folder, without `.` and `..`.
+pub(crate) fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let errno = unsafe { libc::__errno_location() };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let errno = unsafe { libc::__error() };
+    // A second descriptor, because closedir closes the one it is given.
+    let fd = std::os::fd::IntoRawFd::into_raw_fd(openat(
+        dir,
+        c".",
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    )?);
+    // SAFETY: fdopendir takes over fd on success; readdir's entry is copied before the next
+    // call, and errno belongs to this thread.
+    unsafe {
+        let d = libc::fdopendir(fd);
+        if d.is_null() {
+            let e = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(e);
+        }
+        let mut out = Vec::new();
+        let r = loop {
+            *errno = 0;
+            let ent = libc::readdir(d);
+            if ent.is_null() {
+                break match *errno {
+                    0 => Ok(()),
+                    e => Err(io::Error::from_raw_os_error(e)),
+                };
+            }
+            let name = CStr::from_ptr((*ent).d_name.as_ptr());
+            if name != c"." && name != c".." {
+                out.push(name.to_owned());
+            }
+        };
+        libc::closedir(d);
+        r.map(|_| out)
+    }
+}
+
+/// Read once, before other threads create files: it can only be read by setting it.
+pub(crate) fn umask() -> u32 {
     static MODE: OnceLock<u32> = OnceLock::new();
     *MODE.get_or_init(|| {
         // SAFETY: always succeeds; restored at once.
@@ -86,7 +132,7 @@ pub(crate) fn default_mode() -> u32 {
             libc::umask(m);
             m
         };
-        0o666 & !(m as u32)
+        m as u32
     })
 }
 
@@ -126,7 +172,30 @@ pub(crate) fn partial_name(name: &CStr) -> CString {
 /// Where files go: one named file, or a folder.
 pub(crate) enum Dest {
     One { dir: Dir, name: CString },
-    Tree { root: Dir },
+    Tree { root: Dir, new: Option<NewRoot> },
+}
+
+/// A destination folder this run created. It stays private until the source says which mode
+/// it has, and is removed again if the session never got that far.
+pub(crate) struct NewRoot {
+    path: PathBuf,
+    used: AtomicBool,
+}
+
+impl Drop for NewRoot {
+    fn drop(&mut self) {
+        if !self.used.load(Ordering::Acquire) {
+            let _ = std::fs::remove_dir(&self.path); // fails unless it is empty
+        }
+    }
+}
+
+/// What is at the destination now.
+pub(crate) enum Existing {
+    Nothing,
+    Link,
+    /// A regular file, with its permission bits.
+    File(u32),
 }
 
 /// A resolved destination: its folder and its name in it.
@@ -149,15 +218,34 @@ impl Dest {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let dir = open_dir(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        let dir = open_dir(parent, 0).map_err(|e| format!("{}: {e}", parent.display()))?;
         let name = CString::new(name.as_bytes()).map_err(|_| "NUL in path".to_string())?;
         Ok(Dest::One { dir, name })
     }
 
     pub(crate) fn tree(path: &Path) -> Result<Self, String> {
-        std::fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let root = open_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Dest::Tree { root })
+        use std::os::unix::fs::DirBuilderExt;
+        let show = |e: io::Error| format!("{}: {e}", path.display());
+        // With a trailing slash the system would follow a link.
+        let b = path.as_os_str().as_bytes();
+        let n = b.iter().rposition(|c| *c != b'/').map_or(b.len().min(1), |i| i + 1);
+        let path = Path::new(OsStr::from_bytes(&b[..n]));
+        if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(p).map_err(show)?;
+        }
+        let new = match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => Some(NewRoot { path: path.to_path_buf(), used: AtomicBool::new(false) }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+            Err(e) => return Err(show(e)),
+        };
+        let root = open_dir(path, libc::O_NOFOLLOW).map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) if path.is_symlink() => format!(
+                "destination is a symlink (refused): {0}; give the real folder, or {0}/. to follow it",
+                path.display()
+            ),
+            _ => show(e),
+        })?;
+        Ok(Dest::Tree { root, new })
     }
 
     /// Find the folder that holds `rel`. Without `create`, a missing folder gives `None`.
@@ -166,7 +254,7 @@ impl Dest {
             Dest::One { dir, name } => {
                 Ok(Some(Spot { dir: Arc::clone(dir), name: name.clone() }))
             }
-            Dest::Tree { root } => {
+            Dest::Tree { root, .. } => {
                 let mut parts = components(rel)?;
                 let name = parts.pop().expect("at least one component");
                 if is_partial_name(name.to_bytes()) {
@@ -177,28 +265,56 @@ impl Dest {
         }
     }
 
-    pub(crate) fn make_dir(&self, rel: &[u8]) -> Result<(), String> {
-        match self {
-            Dest::One { .. } => Err("unexpected folder".into()),
-            Dest::Tree { root } => walk(root, &components(rel)?, true).map(|_| ()),
+    /// Create a folder, or accept an existing one. Its parents come first in the list.
+    /// `later` means the real mode is set at the end, so until then only we may enter.
+    pub(crate) fn make_dir(&self, rel: &[u8], mode: u32, later: bool) -> Result<(), String> {
+        let Dest::Tree { root, new } = self else { return Err("unexpected folder".into()) };
+        // The owner must be able to write into it while copying.
+        let mode = if later { 0o700 } else { mode & 0o777 | 0o700 };
+        if rel.is_empty() {
+            if let Some(n) = new {
+                chmod_dir(root, mode & !umask())?;
+                n.used.store(true, Ordering::Release);
+            }
+            return Ok(());
         }
+        let mut parts = components(rel)?;
+        let name = parts.pop().expect("at least one component");
+        let parent = walk(root, &parts, true)?.ok_or("parent folder is missing")?;
+        // SAFETY: valid fd and name.
+        let r = cvt(unsafe {
+            libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode as libc::mode_t)
+        });
+        match r {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                walk(&parent, &[name], false).map(|_| ())
+            }
+            Err(e) => Err(format!("create folder: {e}")),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// Whether a file is on the filesystem that `sync_all` flushes.
+    pub(crate) fn same_fs(&self, f: &File) -> bool {
+        let (Dest::One { dir, .. } | Dest::Tree { root: dir, .. }) = self;
+        // SAFETY: zeroed stat is a valid out-buffer for fstat.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let ok = cvt(unsafe { libc::fstat(dir.as_raw_fd(), &mut st) }).is_ok();
+        ok && stat_fd(f).is_ok_and(|s| s.st_dev == st.st_dev)
     }
 
     pub(crate) fn set_dir_mode(&self, rel: &[u8], mode: u32) -> Result<(), String> {
-        let Dest::Tree { root } = self else { return Ok(()) };
-        if let Some(d) = walk(root, &components(rel)?, false)? {
-            // SAFETY: valid fd.
-            cvt(unsafe { libc::fchmod(d.as_raw_fd(), (mode & 0o7777) as libc::mode_t) })
-                .map_err(|e| format!("set folder mode: {e}"))?;
+        let Dest::Tree { root, .. } = self else { return Ok(()) };
+        let parts = if rel.is_empty() { Vec::new() } else { components(rel)? };
+        match walk(root, &parts, false)? {
+            Some(d) => chmod_dir(&d, mode),
+            None => Ok(()),
         }
-        Ok(())
     }
-}
 
-impl Dest {
     /// Flush everything written to the destination's filesystem.
     pub(crate) fn sync_all(&self) -> Result<(), String> {
-        let (Dest::One { dir, .. } | Dest::Tree { root: dir }) = self;
+        let (Dest::One { dir, .. } | Dest::Tree { root: dir, .. }) = self;
         #[cfg(target_os = "linux")]
         // SAFETY: valid fd.
         cvt(unsafe { libc::syncfs(dir.as_raw_fd()) }).map_err(|e| format!("write to disk: {e}"))?;
@@ -212,7 +328,16 @@ impl Dest {
     }
 }
 
-fn walk(root: &Dir, parts: &[CString], create: bool) -> Result<Option<Dir>, String> {
+/// Set-id and sticky bits are never copied.
+fn chmod_dir(d: &OwnedFd, mode: u32) -> Result<(), String> {
+    // SAFETY: valid fd.
+    cvt(unsafe { libc::fchmod(d.as_raw_fd(), (mode & 0o777) as libc::mode_t) })
+        .map(|_| ())
+        .map_err(|e| format!("set folder mode: {e}"))
+}
+
+/// Open a folder below `root` one component at a time, never through a link.
+pub(crate) fn walk(root: &Dir, parts: &[CString], create: bool) -> Result<Option<Dir>, String> {
     let mut cur = Arc::clone(root);
     for p in parts {
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
@@ -232,7 +357,7 @@ fn walk(root: &Dir, parts: &[CString], create: bool) -> Result<Option<Dir>, Stri
         };
         cur = Arc::new(next.map_err(|e| match e.raw_os_error() {
             Some(libc::ELOOP) | Some(libc::ENOTDIR) => format!(
-                "{:?} in the destination is a symlink or not a folder (refused)",
+                "folder {:?} is a symlink or not a folder (refused)",
                 p.to_string_lossy()
             ),
             _ => format!("folder {:?}: {e}", p.to_string_lossy()),
@@ -243,21 +368,32 @@ fn walk(root: &Dir, parts: &[CString], create: bool) -> Result<Option<Dir>, Stri
 
 impl Spot {
     /// The existing destination, for `-A`. Only a regular file counts.
-    pub(crate) fn open_existing(&self) -> Option<File> {
+    pub(crate) fn open_existing(&self) -> Result<Option<File>, String> {
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        let f: File = openat(&self.dir, &self.name, flags, 0).ok()?.into();
-        is_type(&stat_fd(&f).ok()?, libc::S_IFREG).then_some(f)
+        let f: File = match openat(&self.dir, &self.name, flags, 0) {
+            Ok(fd) => fd.into(),
+            Err(e) => {
+                return match e.raw_os_error() {
+                    // Nothing to compare with, so the file is sent in full.
+                    Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::EACCES)
+                    | Some(libc::ENXIO) => Ok(None),
+                    _ => Err(format!("open destination: {e}")),
+                }
+            }
+        };
+        let st = stat_fd(&f).map_err(|e| e.to_string())?;
+        Ok(is_type(&st, libc::S_IFREG).then_some(f))
     }
 
     /// Refuse to replace a folder or a device. A symlink itself is replaced, as in 1.x.
-    /// Returns whether something is there now.
-    pub(crate) fn check_replaceable(&self) -> Result<bool, String> {
-        match stat_at(&self.dir, &self.name).map_err(|e| e.to_string())? {
-            Some(st) if !is_type(&st, libc::S_IFREG) && !is_type(&st, libc::S_IFLNK) => {
-                Err("destination exists and is not a regular file".into())
-            }
-            st => Ok(st.is_some()),
-        }
+    pub(crate) fn check_replaceable(&self) -> Result<Existing, String> {
+        Ok(match stat_at(&self.dir, &self.name).map_err(|e| e.to_string())? {
+            None => Existing::Nothing,
+            Some(st) if is_type(&st, libc::S_IFLNK) => Existing::Link,
+            #[allow(clippy::unnecessary_cast)] // mode_t differs between systems
+            Some(st) if is_type(&st, libc::S_IFREG) => Existing::File(st.st_mode as u32 & 0o777),
+            Some(_) => return Err("destination exists and is not a regular file".into()),
+        })
     }
 }
 
@@ -357,6 +493,10 @@ impl Partial {
         r
     }
 
+    /// `mode` is the source's. With `mtime` (`--preserve`) both are applied as they are.
+    /// Otherwise a replaced file keeps its mode and a new one also follows the umask,
+    /// so a private file does not become readable by others.
+    ///
     /// Move the finished file over the destination. Its data reaches the disk first, except
     /// for a new file when `lazy`: then the caller syncs the whole folder once at the end.
     /// Replacing an existing file is never lazy, or a power cut could lose both versions.
@@ -366,8 +506,13 @@ impl Partial {
         mtime: Option<(i64, u32)>,
         lazy: bool,
     ) -> Result<(), String> {
-        let exists = self.spot.check_replaceable()?;
-        if exists || !lazy {
+        let now = self.spot.check_replaceable()?;
+        let mode = match now {
+            _ if mtime.is_some() => mode,
+            Existing::File(m) => m,
+            _ => mode & !umask(),
+        };
+        if !matches!(now, Existing::Nothing) || !lazy {
             self.file.sync_data().map_err(|e| format!("write to disk: {e}"))?;
         }
         set_meta(&self.file, mode, mtime)?;
@@ -380,8 +525,13 @@ impl Partial {
                 self.spot.name.as_ptr(),
             )
         })
-        .map_err(|e| format!("rename into place: {e}"))?;
-        Ok(())
+        .map(|_| ())
+        .map_err(|e| {
+            // A read-only partial could not be opened again to resume.
+            // SAFETY: valid fd.
+            unsafe { libc::fchmod(self.file.as_raw_fd(), 0o600) };
+            format!("rename into place: {e}")
+        })
     }
 
     /// Flush the folder entry too. Worth it for one file, too slow for thousands.
@@ -423,7 +573,7 @@ impl Partial {
 /// Mode and time go on through the open file, so a swapped name cannot redirect them.
 pub(crate) fn set_meta(f: &File, mode: u32, mtime: Option<(i64, u32)>) -> Result<(), String> {
     // SAFETY: valid fd.
-    cvt(unsafe { libc::fchmod(f.as_raw_fd(), (mode & 0o7777) as libc::mode_t) })
+    cvt(unsafe { libc::fchmod(f.as_raw_fd(), (mode & 0o777) as libc::mode_t) })
         .map_err(|e| format!("set mode: {e}"))?;
     if let Some((sec, nsec)) = mtime {
         // SAFETY: zeroed timespec is valid; fields are set below.
@@ -471,9 +621,9 @@ fn lock(f: &File, until: Instant, stop: &impl Fn() -> bool) -> Result<(), String
             _ => return Err(format!("lock partial file: {e}")),
         }
         if stop() || Instant::now() >= until {
-            return Err("another bbx is writing this destination \
-                        (after a dropped connection it can take 2 minutes to let go)"
-                .into());
+            return Err(format!(
+                "{LOCKED} (after a dropped connection it can take 2 minutes to let go)"
+            ));
         }
         std::thread::sleep(Duration::from_millis(200));
     }

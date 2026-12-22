@@ -9,6 +9,7 @@ pub(crate) const SKIP: u8 = 4;
 pub(crate) const FILES_END: u8 = 5;
 pub(crate) const WANT: u8 = 6;
 pub(crate) const HAVE: u8 = 7;
+pub(crate) const HASH: u8 = 16;
 pub(crate) const MATCH: u8 = 8;
 pub(crate) const DATA: u8 = 9;
 pub(crate) const CHUNK_END: u8 = 10;
@@ -19,8 +20,7 @@ pub(crate) const ERROR: u8 = 14;
 pub(crate) const PING: u8 = 15;
 
 pub(crate) const LIST_TREE: u8 = 1;
-pub(crate) const LIST_PRESERVE: u8 = 2;
-pub(crate) const LIST_HASHED: u8 = 4;
+pub(crate) const LIST_HASHED: u8 = 2;
 
 pub(crate) const SKIP_LINK: u8 = 0;
 pub(crate) const SKIP_FAILED: u8 = 1;

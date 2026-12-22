@@ -64,15 +64,15 @@ fn preserve_keeps_mode_and_time() {
     let t = std::time::UNIX_EPOCH + std::time::Duration::new(1_000_000_000, 123_456_789);
     let f = std::fs::File::open(&src).unwrap();
     f.set_times(std::fs::FileTimes::new().set_modified(t)).unwrap();
-    pair_ok(&src, &dst, &[], &["--preserve"]);
+    pair_ok(&src, &dst, &["--preserve"], &[]);
     let m = std::fs::metadata(&dst).unwrap();
     assert_eq!((m.mode() & 0o7777, m.modified().unwrap()), (0o440, t));
-    // Without it, the mode follows the umask rather than the private partial file.
+    // Without it, a new file gets the source's mode, reduced by the umask as `cp` does.
     let plain = d.path("plain");
     pair_ok(&src, &plain, &[], &[]);
     std::fs::write(d.path("ref"), b"").unwrap();
     let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
-    assert_eq!(mode(&plain), mode(&d.path("ref")));
+    assert_eq!(mode(&plain), mode(&d.path("ref")) & 0o440);
 }
 
 #[test]

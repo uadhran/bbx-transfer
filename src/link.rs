@@ -104,11 +104,26 @@ const CTX_DIAL: &str = "bbx 3 handshake dialer proof";
 const CTX_TO_ACCEPTER: &str = "bbx 3 traffic dialer to accepter";
 const CTX_TO_DIALER: &str = "bbx 3 traffic accepter to dialer";
 
-fn hs_read(s: &mut TcpStream, buf: &mut [u8], what: &str) -> Result<(), Fail> {
-    s.read_exact(buf).map_err(|e| match e.kind() {
-        ErrorKind::WouldBlock | ErrorKind::TimedOut => Fail::net("handshake timed out"),
-        _ => Fail::net(format!("{what}: {e}")),
-    })
+/// `until` bounds the whole handshake, so sending one byte at a time does not stretch it.
+fn hs_read(s: &mut TcpStream, buf: &mut [u8], what: &str, until: Instant) -> Result<(), Fail> {
+    let mut n = 0;
+    while n < buf.len() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Fail::net("handshake timed out"));
+        }
+        // Also replaces the short accept timeout that a new socket inherits.
+        let _ = s.set_read_timeout(Some(left));
+        match s.read(&mut buf[n..]) {
+            Ok(0) => return Err(Fail::net(format!("{what}: connection closed"))),
+            Ok(k) => n += k,
+            Err(e) => match e.kind() {
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted => {}
+                _ => return Err(Fail::net(format!("{what}: {e}"))),
+            },
+        }
+    }
+    Ok(())
 }
 
 /// Dialer side. `session` is the same for every stream of one session.
@@ -120,7 +135,7 @@ pub(crate) fn handshake_dial(
     psk: &[u8; 32],
     session: &[u8; 32],
 ) -> Result<(Conn, [u8; 32]), Fail> {
-    let _ = s.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let until = Instant::now() + HANDSHAKE_TIMEOUT;
     let _ = s.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let mut t = Vec::with_capacity(HELLO_LEN + REPLY_LEN);
     t.extend_from_slice(MAGIC);
@@ -132,13 +147,14 @@ pub(crate) fn handshake_dial(
     s.write_all(&t).map_err(|e| Fail::net(format!("handshake send: {e}")))?;
 
     let mut reply = [0u8; REPLY_LEN + 32];
-    if let Err(f) = hs_read(&mut s, &mut reply, "handshake read") {
+    if let Err(f) = hs_read(&mut s, &mut reply, "handshake read", until) {
         // A refusal closes the connection without a reason, so name the likely ones.
         return Err(if f.msg.contains("timed out") {
             f
         } else {
             Fail::local(
-                "peer refused the handshake: different -s, -e/-E or role, or it runs bbx 1.x",
+                "peer refused the handshake: different -s, -e/-E or role, it runs bbx 1.x, \
+                 or the connection dropped",
             )
         });
     }
@@ -170,11 +186,10 @@ pub(crate) fn handshake_accept(
     psk: &[u8; 32],
     session: &[u8; 32],
 ) -> Result<(Conn, usize, [u8; 32]), Fail> {
-    // Without this the socket keeps the listener's accept timeout, which is only a poll step.
-    let _ = s.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let until = Instant::now() + HANDSHAKE_TIMEOUT;
     let _ = s.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let mut t = vec![0u8; HELLO_LEN];
-    hs_read(&mut s, &mut t[..4], "handshake read")?;
+    hs_read(&mut s, &mut t[..4], "handshake read", until)?;
     if &t[..4] != MAGIC {
         let first = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
         return Err(Fail::local(if first < 64 {
@@ -183,7 +198,7 @@ pub(crate) fn handshake_accept(
             "peer does not speak BBX3".to_string()
         }));
     }
-    hs_read(&mut s, &mut t[4..], "handshake read")?;
+    hs_read(&mut s, &mut t[4..], "handshake read", until)?;
     let word = |i: usize| u32::from_le_bytes([t[i], t[i + 1], t[i + 2], t[i + 3]]);
     let (flags, streams, id) = (word(4), word(8) as usize, word(12) as usize);
     if flags != h.flags() {
@@ -210,7 +225,7 @@ pub(crate) fn handshake_accept(
     s.write_all(&reply).map_err(|e| Fail::net(format!("handshake send: {e}")))?;
 
     let mut proof = [0u8; 32];
-    hs_read(&mut s, &mut proof, "peer left the handshake (wrong key?)")?;
+    hs_read(&mut s, &mut proof, "peer left the handshake (wrong key?)", until)?;
     if !ct_eq(&proof, &mac(CTX_DIAL, psk, &t)) {
         return Err(Fail::local("wrong session key"));
     }

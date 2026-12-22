@@ -24,9 +24,9 @@ pub fn usage(code: i32) {
          -w SIZE       socket buffer size\n\
          -c | -C       chunk hashes on (default) | off\n\
          -e | -E       encryption on (default) | off\n\
-         -k HEX        fixed session key\n\n\
-         By hand: bbx sink -l ADDR -o FILE   and   bbx source -a ADDR -i FILE -k KEY\n\
-         (either end can listen with -l; --key-stdin reads the key from stdin)\n\n\
+         -k HEX        fixed session key; other users can see it, so prefer BBX_KEY\n\n\
+         By hand: bbx sink -l ADDR -o FILE   and   BBX_KEY=KEY bbx source -a ADDR -i FILE\n\
+         (either end can listen with -l; --preserve belongs to the sink)\n\n\
          Environment: BBX_REMOTE BBX_ADVERTISE BBX_KEY BBX_PORT_RANGE BBX_IO_TIMEOUT_SECS\n\
          BBX_BIND BBX_PEER_ALLOW BBX_PEER_DEFAULT BBX_AGENT_WAIT_SECS BBX_ALLOW_CLEAR=1",
         env!("CARGO_PKG_VERSION")
@@ -64,6 +64,9 @@ pub(crate) struct Flags {
     pub(crate) agent: bool,
     /// Seconds to wait for another session's lock. Set by `bbx cp` on a retry.
     pub(crate) lock_wait: u64,
+    /// `bbx cp` hands these two settings to its agent, which has its own environment.
+    pub(crate) io_timeout: u64,
+    pub(crate) allow_clear: bool,
     pub(crate) rest: Vec<String>,
 }
 
@@ -92,6 +95,8 @@ pub(crate) fn parse_flags(args: &[String]) -> Result<Flags, String> {
         rate: 0,
         agent: false,
         lock_wait: 0,
+        io_timeout: 0,
+        allow_clear: false,
         rest: Vec::new(),
     };
     let mut i = 0;
@@ -156,6 +161,13 @@ pub(crate) fn parse_flags(args: &[String]) -> Result<Flags, String> {
                     .parse()
                     .map_err(|_| "bad --lock-wait".to_string())?;
             }
+            "--io-timeout" => {
+                i += 1;
+                f.io_timeout = need(args, i, "--io-timeout")?
+                    .parse()
+                    .map_err(|_| "bad --io-timeout".to_string())?;
+            }
+            "--allow-clear" => f.allow_clear = true,
             "--proto" => {
                 i += 1;
                 let v = need(args, i, "--proto")?;
