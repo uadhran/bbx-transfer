@@ -27,13 +27,15 @@ Honest split: **shipped**, **open**, **out of scope for now**.
 | **1.1.2** | `-r` pull uses each file's size from GNU find; files ≤1 MiB use 1 stream, larger files use `-s`; find without `-printf` warns and uses 1 stream |
 | **1.1.3** | Disk space reserved before data arrives (Linux); `-r` pull warns about skipped symlinks and empty dirs; constant-time stream-id MAC check; timeouts matched by error kind; USAGE recipes default to encrypt + BLAKE3; CI runs clippy and `cargo audit` |
 | **1.1.4** | A failed resize of the output no longer leaves a temp file; the `done` line says MiB/s, which is what it always measured; REPORT speed claims corrected |
-| **C8 partial** | Windows: `FileExt` cfg only (not full support) |
+| **2.0.0** (not released yet) | Protocol BBX3, both ends must be 2.x. Automatic resume, `--retry`, `--fresh`, `--verify`; `-A` compares an existing destination without changing it in place; a folder copies in one session with empty folders and non-UTF-8 names; challenge handshake; default 8 streams; `-R` removed |
 
 Protocol: [SPEC.md](SPEC.md).
 
 ## Open
 
-Nothing is scheduled for 1.x.
+- Benchmark 2.0 against 1.1.4 and mscp on the real link, then release 2.0.0.
+
+Ideas without a plan: include/exclude filters, `--dry-run`, copying symlinks. Open an issue if you need one.
 
 ## Closed — will not implement (product boundary)
 
@@ -46,7 +48,7 @@ These were research “gaps” that are **out of product scope**, not deferred b
 | F4 | Delta/dedup | rsync/`sy` territory |
 | F5 | S3 | Not this tool |
 | F6 | bbcp wire compat | Different protocol by design |
-| C8 | Windows | Not needed for this tool; only the `FileExt` cfg exists |
+| C8 | Windows | Not needed for this tool; 2.0 builds on Unix-like systems only |
 | C10 | crates.io publish | Name `bbx` taken (BBCode); binary releases via GitHub (C9) |
 
 Measured, not planned: larger or autotuned socket buffers. On our link 8, 16 and 32 streams pulled 200 MiB at

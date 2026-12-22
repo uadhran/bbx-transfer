@@ -1,6 +1,23 @@
 # bbx 2.0 design: resume, folder sessions, new handshake
 
-Status: **approved 2026-12-22**, all four recommendations in section 10 accepted. Nothing here is implemented yet. Written against 1.1.3.
+Status: **built**, not yet released. All four recommendations in section 10 were accepted on 2026-12-22. The text below is the
+original plan, written against 1.1.3. [SPEC.md](SPEC.md) describes what bbx 2.0 really does.
+
+## 0. What changed while building
+
+| Plan | Built | Why |
+|---|---|---|
+| Stream 0 is control only | It also carries data | Keeps `-s 1` simple and uses every connection |
+| The sink sends its hashes in `HAVE`, the source compares | The sink names the chunks, the source sends `HASH`, the sink compares | A hostile source could guess existing files from their hashes |
+| No message for missing chunks | `WANT` | Sending starts sooner, and data is only sent when asked for |
+| `MATCH` from the source, covering a range | From the sink, one chunk | Simpler, and the cost is a few bytes per MiB |
+| `DATA` may arrive before `FILE` | Never happens | Data is sent only after the sink asked for it |
+| `accept_session` and `dial_session` compared by both ends | Same, plus flags for encryption and role in the hello | A wrong `-e`/`-E` or two sinks fail with a clear message |
+| 5 s handshake timeout | 20 s in total | Handshakes run in parallel, so a slow one delays nobody |
+| At most 64 files open | At most 256 entries waiting for confirmation | Fits the usual limit of 1024 open files |
+| 32 rejected connections stop the listener | They are only counted | A port scan could stop a copy |
+| `fdatasync` for every file | New files up to 4 MiB in a folder are synced together at the end | One sync per file dominated folders of small files |
+| Default 4 streams | Default 8 | Faster on the measured link |
 
 ## 1. Goals
 
