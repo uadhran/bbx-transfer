@@ -42,7 +42,7 @@ $BBX cp -s 8 -P 1 \
 
 | Flag | Meaning |
 |------|---------|
-| `-s 8` | 8 streams (good default) |
+| `-s 8` | 8 streams (good default). On a slow long-distance link also try `-s 16`: it was about 14% faster on ours, and `-s 32` added nothing |
 | `-P 1` | progress every 1s |
 | *(default)* | encrypt + BLAKE3 check (keep this) |
 | `-A` | resume partial dest |

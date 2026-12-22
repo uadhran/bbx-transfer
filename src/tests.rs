@@ -4,7 +4,7 @@ use std::io::Write;
 use crate::cli::{parse_key, parse_port_range};
 use crate::commands::{is_remote_spec, split_host_path, streams_for_len};
 use crate::crypto::{aead_decrypt, aead_encrypt, derive_aead_key, frame_aad, gen_key, hex, stream_id_tag};
-use crate::engine::sink_work_path;
+use crate::engine::{finish_sink, sink_work_path};
 use crate::net::{
     accept_streams, bind_ephemeral, cleartext_allowed, ensure_local_peer_default, peer_allowlist,
     split_listen_spec, validate_advertise,
@@ -502,4 +502,34 @@ fn parse_find_listing_reports_symlinks_and_empty_dirs() {
     assert_eq!(l.files, vec![(5, "a".into())]);
     assert_eq!(l.symlinks, vec!["link".to_string(), "d/l2".to_string()]);
     assert_eq!(l.empty_dirs, vec!["empty".to_string()]);
+}
+
+/// A size the filesystem refuses must fail without leaving the temp file behind.
+#[test]
+fn sink_removes_temp_when_set_len_fails() {
+    let dir = std::env::temp_dir().join(format!("bbx_setlen_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out.bin");
+    std::fs::write(&out, b"old").unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (conn, _) = listener.accept().unwrap();
+    peer.write_all(crate::MAGIC).unwrap();
+    peer.write_all(&0u32.to_le_bytes()).unwrap(); // flags
+    peer.write_all(&u64::MAX.to_le_bytes()).unwrap(); // size
+    peer.write_all(&1u32.to_le_bytes()).unwrap(); // streams
+
+    let r = finish_sink(
+        vec![conn], out.to_str().unwrap(), 1, false, 0, false, None, false, true, 0,
+    );
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let kept = std::fs::read(&out).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(r.is_err());
+    assert_eq!(names, ["out.bin"]);
+    assert_eq!(kept, b"old");
 }

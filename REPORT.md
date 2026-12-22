@@ -5,20 +5,33 @@
 **Run ID:** `20260729T144307Z`  
 **Purpose:** Measure real throughput and fitness of `bbx` vs common tools on a live lab WAN path, for internal use and pitch.
 
+> **Update, November 2026: the "3× pull" result did not repeat.** The July run below used v0.6.0 with 1–3 runs per cell.
+> A later run with bbx 1.1.2 (172 transfers, all checksums matched) gave these medians for encrypted bbx, 8 connections:
+>
+> | MiB/s | scp | rsync | mscp | rclone | bbx | bbx vs scp |
+> |---|---:|---:|---:|---:|---:|---:|
+> | One file, push | 3.34 | 3.51 | 4.46 | 3.58 | 4.38 | 1.3× |
+> | One file, pull | 3.38 | 3.35 | 4.54 | 4.42 | 4.54 | 1.3× |
+> | Folder of large files, push | 2.34 | 2.36 | 3.44 | 3.27 | 3.21 | 1.4× |
+> | Folder of large files, pull | 1.93 | 2.10 | 4.27 | 3.18 | 3.39 | 1.8× |
+>
+> bbx is faster than scp and rsync here, about level with mscp on single files, and behind mscp on folders.
+> Quote these numbers, not the July ones. Sections 2 to 4 are kept as the July record.
+
 ---
 
 ## 1. Executive summary
 
 | Scenario | Winner | Headline |
 |----------|--------|----------|
-| **Large file WAN push** | **bbx** | ~**1.6–1.7×** scp / typical rsync |
-| **Large file WAN pull** | **bbx** | ~**3×** scp / rsync |
+| **Large file WAN push** | **bbx** | ~**1.3×** scp / rsync (July: 1.6–1.7×) |
+| **Large file WAN pull** | **bbx** | ~**1.3×** scp / rsync (July: 3×, not repeated) |
 | **Encrypt vs clear (large WAN)** | Tie | Negligible difference on this link |
 | **Many tiny files / trees** | **rsync** | bbx `-r` is one session per file; hours vs seconds |
 | **Local disk copy** | rsync / `cp` | bbx loopback is TCP+protocol, not pure disk |
 
 **Pitch in one line:**  
-On high-latency / multi-stream-friendly WAN bulk transfers of large files, **bbx delivers ~1.6× push and ~3× pull vs scp/rsync**, with encryption nearly free; it is **not** a replacement for rsync on metadata-heavy trees.
+On high-latency / multi-stream-friendly WAN bulk transfers of large files, **bbx delivers ~1.3× scp/rsync on single files in both directions**, with encryption nearly free; it is **not** a replacement for rsync on metadata-heavy trees.
 
 ---
 
@@ -206,7 +219,7 @@ export BBX_REMOTE=/path/to/bbx
 ## 6. Pitch slide bullets (copy-ready)
 
 1. **bbx** is a multi-stream TCP bulk copier (SSH bootstrap, open BBX2 protocol).  
-2. On our lab WAN, **large-file pull ~3× scp/rsync; push ~1.6×**.  
+2. On our lab WAN, **large files move ~1.3× as fast as scp/rsync, push and pull** (November 2026).  
 3. **Encryption + BLAKE3 ≈ free** vs clear on that path.  
 4. **Not rsync:** tiny-file trees are a known non-goal / weak area.  
 5. **Portable deploy** via musl binary; same version both ends.  
@@ -230,6 +243,6 @@ Public product docs: [README.md](README.md), [SPEC.md](SPEC.md), [releases](http
 
 The benchmark supports a clear, defensible story:
 
-> **For large-file bulk transfer over our WAN, bbx is materially faster than scp and rsync (especially pull), with multi-stream TCP and cheap optional crypto. It is a specialist tool, not a general rsync replacement.**
+> **For large-file bulk transfer over our WAN, bbx is faster than scp and rsync (about 1.3× on single files), with multi-stream TCP and cheap optional crypto. It is a specialist tool, not a general rsync replacement.**
 
-Use the **2 GiB** and **760 MiB pull** tables as primary evidence; call out tree/tiny-file limits and caveats up front so the pitch stays credible.
+Use the **November 2026** table at the top as primary evidence; call out tree/tiny-file limits and caveats up front so the pitch stays credible.

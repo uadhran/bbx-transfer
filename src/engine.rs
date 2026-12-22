@@ -134,7 +134,6 @@ pub(crate) fn sink_work_path(out: &str, resume_from: u64) -> Result<(String, boo
     Ok((tmp.to_string_lossy().into_owned(), true))
 }
 
-/// On failed transfer: delete temp (fresh) or shrink resume dest to trusted prefix.
 /// Reserve disk blocks for the bytes still to come, so a full disk fails here,
 /// before any data arrives, instead of partway through the transfer.
 /// Filesystems without fallocate support skip the check.
@@ -161,6 +160,7 @@ fn reserve_space(file: &File, from: u64, size: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// On failed transfer: delete temp (fresh) or shrink resume dest to trusted prefix.
 pub(crate) fn sink_fail_cleanup(work: &str, resume_from: u64, is_temp: bool) {
     if is_temp || resume_from == 0 {
         let _ = std::fs::remove_file(work);
@@ -326,12 +326,13 @@ pub(crate) fn finish_sink(
         .truncate(resume_from == 0)
         .open(&work_path)
         .map_err(|e| e.to_string())?;
-    if resume_from > 0 && have > resume_from {
-        file.set_len(resume_from).map_err(|e| e.to_string())?;
-    }
-    file.set_len(size).map_err(|e| e.to_string())?;
 
+    // Everything after the open runs in here, so any failure reaches the cleanup below.
     let transfer = (|| -> Result<(), String> {
+        if resume_from > 0 && have > resume_from {
+            file.set_len(resume_from).map_err(|e| e.to_string())?;
+        }
+        file.set_len(size).map_err(|e| e.to_string())?;
         reserve_space(&file, resume_from, size)?;
         let remaining = size - resume_from;
         let ranges = split_ranges(remaining, streams)
@@ -693,7 +694,7 @@ pub(crate) fn finish_source(
         );
     } else {
         eprintln!(
-            "bbx: done {} bytes in {:.2}s ({:.1} MB/s){}{}",
+            "bbx: done {} bytes in {:.2}s ({:.1} MiB/s){}{}",
             size,
             elapsed,
             size as f64 / elapsed / 1024.0 / 1024.0,
