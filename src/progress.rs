@@ -1,6 +1,7 @@
 //! Progress bar, JSON events, and the summary line.
 
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{HumanBytes, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -15,6 +16,62 @@ pub(crate) struct Report {
     pub(crate) crypt: bool,
 }
 
+/// The bar's speed covers this much time, so it is steady but follows the network.
+const SPEED_WINDOW: Duration = Duration::from_secs(8);
+
+/// Recent network speed. Data that was already there is never part of it.
+#[derive(Default)]
+pub(crate) struct Speed(VecDeque<(Instant, u64)>);
+
+impl Speed {
+    /// Bytes per second, given that `net` bytes had crossed the network at `now`.
+    /// Zero during the first second, which is too short to measure.
+    pub(crate) fn update(&mut self, now: Instant, net: u64) -> f64 {
+        if net == 0 {
+            // Still checking: start measuring when the first data moves.
+            self.0.clear();
+        }
+        self.0.push_back((now, net));
+        while self.0.len() > 2 && now.duration_since(self.0[1].0) >= SPEED_WINDOW {
+            self.0.pop_front();
+        }
+        let (t, n) = self.0[0];
+        let secs = now.duration_since(t).as_secs_f64();
+        if secs >= 1.0 { net.saturating_sub(n) as f64 / secs } else { 0.0 }
+    }
+}
+
+/// The text after the bar: amount, network speed, time left, and what was kept.
+pub(crate) fn status(done: u64, total: u64, speed: f64, reused: u64, files: Option<u64>) -> String {
+    let mut m = format!("{} of {}", HumanBytes(done), HumanBytes(total));
+    let left = total.saturating_sub(done);
+    if speed >= 1024.0 {
+        let s = (left as f64 / speed).ceil() as u64;
+        let eta = match (s / 3600, s / 60 % 60, s % 60) {
+            (0, 0, s) => format!("{s}s"),
+            (0, m, s) => format!("{m}m{s:02}s"),
+            (h, m, _) => format!("{h}h{m:02}m"),
+        };
+        m += &format!("  {}/s  ETA {eta}", HumanBytes(speed as u64));
+    } else if reused > 0 && left > 0 {
+        m += "  checking existing data";
+    }
+    if let Some(n) = files {
+        m += &format!("  {n} files");
+    }
+    if reused > 0 {
+        m += &format!("  reused {}", HumanBytes(reused));
+    }
+    m
+}
+
+struct Bar {
+    pb: Option<ProgressBar>,
+    /// When the last JSON event was printed.
+    json: Instant,
+    speed: Speed,
+}
+
 /// Counters for one session. `sent` crossed the network; `reused` was already there.
 pub(crate) struct Progress {
     r: Report,
@@ -22,10 +79,11 @@ pub(crate) struct Progress {
     total: AtomicU64,
     pub(crate) sent: AtomicU64,
     pub(crate) reused: AtomicU64,
-    shown: AtomicU64,
+    /// The largest count of delivered bytes so far, so the display never steps back.
+    net: AtomicU64,
     pub(crate) files_ok: AtomicU64,
     pub(crate) files_failed: AtomicU64,
-    bar: Mutex<(Option<ProgressBar>, Instant)>,
+    bar: Mutex<Bar>,
 }
 
 pub(crate) fn json_str(s: &str) -> String {
@@ -50,10 +108,10 @@ impl Progress {
             total: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             reused: AtomicU64::new(0),
-            shown: AtomicU64::new(0),
+            net: AtomicU64::new(0),
             files_ok: AtomicU64::new(0),
             files_failed: AtomicU64::new(0),
-            bar: Mutex::new((None, Instant::now())),
+            bar: Mutex::new(Bar { pb: None, json: Instant::now(), speed: Speed::default() }),
         }
     }
 
@@ -66,12 +124,12 @@ impl Progress {
         // The style must be in place before the first draw.
         pb.set_style(
             ProgressStyle::with_template(
-                "bbx: [{bar:24.cyan/blue}] {percent:>3}%  {bytes_per_sec}  ETA {eta}",
+                "bbx: [{bar:20.cyan/blue}] {percent:>3}%  {msg}",
             )
             .expect("progress template")
             .progress_chars("##-"),
         );
-        self.bar.lock().unwrap_or_else(|p| p.into_inner()).0 = Some(pb);
+        self.bar.lock().unwrap_or_else(|p| p.into_inner()).pb = Some(pb);
     }
 
     fn done_bytes(&self) -> u64 {
@@ -85,13 +143,19 @@ impl Progress {
             return;
         }
         let mut b = self.bar.lock().unwrap_or_else(|p| p.into_inner());
-        let n = self.done_bytes().saturating_sub(queued);
-        // The queue also holds headers, so never step back.
-        let n = self.shown.fetch_max(n, Ordering::Relaxed).max(n);
-        if let Some(pb) = &b.0 {
+        // The queue also holds headers, so the difference can shrink for a moment.
+        let net = self.sent.load(Ordering::Relaxed).saturating_sub(queued);
+        let net = self.net.fetch_max(net, Ordering::Relaxed).max(net);
+        let reused = self.reused.load(Ordering::Relaxed);
+        let n = net + reused;
+        let now = Instant::now();
+        let speed = b.speed.update(now, net);
+        if let Some(pb) = &b.pb {
+            let files = self.r.tree.then(|| self.files_ok.load(Ordering::Relaxed));
             pb.set_position(n);
-        } else if self.r.json && b.1.elapsed() >= Duration::from_secs(self.r.every) {
-            b.1 = Instant::now();
+            pb.set_message(status(n, self.total.load(Ordering::Relaxed), speed, reused, files));
+        } else if self.r.json && b.json.elapsed() >= Duration::from_secs(self.r.every) {
+            b.json = now;
             self.json_progress(n);
         }
     }
@@ -120,7 +184,7 @@ impl Progress {
         if self.r.agent {
             return;
         }
-        match &self.bar.lock().unwrap_or_else(|p| p.into_inner()).0 {
+        match &self.bar.lock().unwrap_or_else(|p| p.into_inner()).pb {
             Some(pb) => pb.suspend(|| eprintln!("bbx: {line}")),
             None => eprintln!("bbx: {line}"),
         }
@@ -149,7 +213,7 @@ impl Progress {
     }
 
     pub(crate) fn stop(&self) {
-        if let Some(pb) = self.bar.lock().unwrap_or_else(|p| p.into_inner()).0.take() {
+        if let Some(pb) = self.bar.lock().unwrap_or_else(|p| p.into_inner()).pb.take() {
             pb.set_draw_target(ProgressDrawTarget::hidden());
             pb.abandon();
         }
@@ -162,8 +226,9 @@ impl Progress {
         let (n, secs) = (self.done_bytes(), self.secs());
         let reused = self.reused.load(Ordering::Relaxed);
         let files = self.files_ok.load(Ordering::Relaxed);
-        if let Some(pb) = self.bar.lock().unwrap_or_else(|p| p.into_inner()).0.take() {
+        if let Some(pb) = self.bar.lock().unwrap_or_else(|p| p.into_inner()).pb.take() {
             pb.set_position(n);
+            pb.set_message(HumanBytes(n).to_string());
             pb.finish();
         }
         if self.r.json {

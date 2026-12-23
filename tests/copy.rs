@@ -148,6 +148,7 @@ fn cp_reports_remote_problems_once_and_clearly() {
 
     // A 1.x agent rejects the first flag it does not know.
     let old = fake_ssh(&d.path("old"), "echo 'bbx: unknown flag --proto' >&2; exit 1");
+    let late = fake_ssh(&d.path("late"), "exec >&- 2>&-; sleep 0.3; exit 127");
     for push in [true, false] {
         let (a, b) = if push {
             (d.path("in").display().to_string(), remote(&d.path("out")))
@@ -163,8 +164,10 @@ fn cp_reports_remote_problems_once_and_clearly() {
         } else {
             (remote(&d.path("in")), d.path("out").display().to_string())
         };
-        let o = run(cp(&bin).env("BBX_REMOTE", "/no/such/bbx").args([a, b]));
-        assert!(!o.status.success() && err(&o).contains("set BBX_REMOTE"), "{}", err(&o));
+        for ssh in [&bin, &late] {
+            let o = run(cp(ssh).env("BBX_REMOTE", "/no/such/bbx").args([&a, &b]));
+            assert!(!o.status.success() && err(&o).contains("set BBX_REMOTE"), "{}", err(&o));
+        }
     }
 }
 

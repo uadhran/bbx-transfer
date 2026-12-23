@@ -367,7 +367,14 @@ pub(crate) fn ssh_start_banner(
 fn banner_fail(agent: &mut SshAgent, msg: String) -> Fail {
     agent.shutdown_relay();
     let old = agent.saw_old_agent();
-    let gone = agent.child.try_wait().ok().flatten();
+    // Its output can end a moment before the process does.
+    let until = Instant::now() + Duration::from_secs(2);
+    let gone = loop {
+        match agent.child.try_wait() {
+            Ok(None) if !old && Instant::now() < until => thread::sleep(Duration::from_millis(10)),
+            r => break r.ok().flatten(),
+        }
+    };
     let _ = agent.child.kill();
     let _ = agent.child.wait();
     match gone {

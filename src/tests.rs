@@ -786,3 +786,32 @@ fn unconfirmed_counts_what_the_peer_has_not_taken() {
         thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// After a resume the bar must show the network's speed, not how fast old data was checked.
+#[test]
+fn progress_speed_ignores_reused_data() {
+    use crate::progress::{status, Speed};
+    const M: u64 = 1024 * 1024;
+    let (t0, mut s) = (Instant::now(), Speed::default());
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    // Three seconds of checking: nothing crosses the network.
+    for i in 0..12 {
+        assert_eq!(s.update(at(i * 250), 0), 0.0);
+    }
+    let line = status(900 * M, 1000 * M, 0.0, 900 * M, None);
+    assert!(line.contains("checking") && !line.contains("ETA"), "{line}");
+    // Then a steady 4 MiB/s, shown from the first second on.
+    let mut v = 0.0;
+    for i in 0..60 {
+        v = s.update(at(3000 + i * 250), i * M);
+        assert!(i < 4 || (v / M as f64 - 4.0).abs() < 0.01, "{i}: {v}");
+    }
+    assert!((v / M as f64 - 4.0).abs() < 0.01, "{v}");
+    let line = status(920 * M, 1000 * M, v, 900 * M, Some(7));
+    for want in ["920.00 MiB of 1000.00 MiB", "4.00 MiB/s", "ETA 20s", "7 files", "reused 900.00 MiB"] {
+        assert!(line.contains(want), "{want}: {line}");
+    }
+    // A stalled network shows no made-up time left.
+    assert!(!status(M, 9 * M, 0.0, 0, None).contains("ETA"));
+    assert!(status(0, 7200 * M, M as f64, 0, None).contains("ETA 2h00m"));
+}
