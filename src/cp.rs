@@ -1,316 +1,194 @@
-//! cp push/pull modes (forward/reverse) and remote file size probes.
+//! `bbx cp`: start the remote agent over ssh, run one session, and retry a broken one.
 
-use crate::cli::{TransferOpts, z_flag};
-use crate::crypto::gen_key;
-use crate::engine::{run_sink_connect, run_sink_with_listener, run_source_connect, run_source_with_listener};
-use crate::net::{advertise_ip, bind_ephemeral, ensure_local_peer_default, host_only};
-use crate::ssh::{
-    ce_flags, finish_agent, resume_flag, shell_quote, ssh_spawn, ssh_start_banner, OLD_AGENT_MSG,
+use crate::cli::{z_flag, Flags};
+use crate::commands::{open_dest, sink_opts, source_opts};
+use crate::link::{random32, Conn, Fail, Hello};
+use crate::net::{
+    accept_streams, advertise_ip, bind_ephemeral, cleartext_allowed, dial_streams,
+    ensure_local_peer_default, host_only, io_timeout,
 };
-use std::process::{Command, Stdio};
+use crate::sink::run_sink;
+use crate::source::{list, run_source};
+use crate::ssh::{agent_exit, finish_agent, remote_bin, shell_quote, ssh_spawn, ssh_start_banner};
+use crate::PROTO;
+use std::path::Path;
+use std::time::Duration;
 
-pub(crate) fn preserve_flag(preserve: bool) -> &'static str {
-    if preserve {
-        " --preserve"
-    } else {
-        ""
+/// How far a session came.
+#[derive(PartialEq, Clone, Copy)]
+enum Stage {
+    Local,
+    Setup,
+    Up,
+}
+
+const MAX_RETRY_WAIT: u64 = 60;
+
+/// Copy between `local` and `remote:rpath`. `push` sends the local side.
+pub(crate) fn cp(f: &Flags, push: bool, remote: &str, rpath: &str, local: &str) -> Result<(), Fail> {
+    if remote.starts_with('-') {
+        return Err(Fail::local(format!("bad host {remote:?}")));
+    }
+    let mut f = f.clone();
+    let mut wait = first_wait();
+    let mut attempt = 0;
+    let mut worked = false;
+    loop {
+        let mut stage = Stage::Local;
+        let e = match session(&f, push, remote, rpath, local, &mut stage) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        // A connection that never worked is a setup problem that waiting will not fix.
+        // Once it has worked, the settings are right and any setup failure is the network.
+        let again = match stage {
+            Stage::Local => false,
+            Stage::Setup => worked,
+            Stage::Up => e.retryable(),
+        };
+        worked |= stage == Stage::Up;
+        if !again {
+            return Err(e);
+        }
+        if attempt >= f.retry {
+            let again = if f.recurse { "the same command with -A" } else { "the same command" };
+            return Err(Fail { msg: format!("{}; run {again} to resume", e.msg), kind: e.kind });
+        }
+        attempt += 1;
+        eprintln!("bbx: {}; retry {attempt} of {} in {wait}s", e.msg, f.retry);
+        std::thread::sleep(Duration::from_secs(wait));
+        wait = (wait * 2).min(MAX_RETRY_WAIT);
+        f.fresh = false;
+        // What finished before the break is compared, not sent again.
+        f.compare = true;
+        // The other end may not have noticed the break yet and still hold the lock.
+        f.lock_wait = io_timeout().as_secs() + 10;
     }
 }
 
-pub(crate) fn rate_flag(rate: u64) -> String {
-    if rate > 0 {
-        format!(" -x {rate}")
-    } else {
-        String::new()
-    }
+/// Seconds before the first retry; doubles each time.
+fn first_wait() -> u64 {
+    std::env::var("BBX_RETRY_WAIT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(5)
 }
 
-fn peer_remote_prefix() -> String {
+/// Flags for the remote end. The key goes over ssh's stdin, never on a command line.
+fn agent_command(f: &Flags, push: bool, rpath: &str, addr: &str, listen: bool) -> String {
+    let (role, path_flag) = if push { ("sink", "-o") } else { ("source", "-i") };
+    // `--proto` comes first, so a 1.x agent names it in its error.
+    let mut c = format!("{} {role} --proto {PROTO} --key-stdin", shell_quote(&remote_bin()));
+    if listen {
+        c = format!("{}{c} -l {addr}{}", peer_prefix(), z_flag(f.port_range));
+    } else {
+        c += &format!(" -a {}", shell_quote(addr));
+    }
+    c += &format!(" {path_flag} {} -s {} -w {}", shell_quote(rpath), f.streams, f.wnd);
+    c += &format!(" --io-timeout {}", io_timeout().as_secs());
+    let mut flag = |on: bool, s: &str| {
+        if on {
+            c.push(' ');
+            c.push_str(s);
+        }
+    };
+    flag(!f.check, "-C");
+    flag(!f.crypt, "-E");
+    flag(f.recurse, "-r");
+    flag(f.preserve && push, "--preserve");
+    flag(!f.crypt && cleartext_allowed("0.0.0.0").is_ok(), "--allow-clear");
+    flag(f.compare && push, "-A");
+    flag(f.fresh && push, "--fresh");
+    flag(f.verify && push, "--verify");
+    flag(f.lock_wait > 0 && push, &format!("--lock-wait {}", f.lock_wait));
+    flag(f.rate > 0 && !push, &format!("-x {}", f.rate));
+    c
+}
+
+fn peer_prefix() -> &'static str {
     match std::env::var("BBX_PEER_ALLOW") {
-        Ok(v) if v.trim() == "any" => "BBX_PEER_ALLOW=any ".to_string(),
-        _ => "BBX_PEER_DEFAULT=ssh ".to_string(),
+        Ok(v) if v.trim() == "any" => "BBX_PEER_ALLOW=any ",
+        _ => "BBX_PEER_DEFAULT=ssh ",
     }
 }
 
-pub(crate) fn cp_push_forward(
-    bin: &str,
+/// One connection's worth of work.
+fn session(
+    f: &Flags,
+    push: bool,
     remote: &str,
     rpath: &str,
-    local_src: &str,
-    opts: TransferOpts,
-    port_range: Option<(u16, u16)>,
-    fixed_key: Option<[u8; 32]>,
-) -> Result<(), String> {
-    let ce = ce_flags(opts.check, opts.crypt);
-    let z = z_flag(port_range);
-    let pf = preserve_flag(opts.preserve);
-    let xf = rate_flag(opts.rate);
-    let streams = opts.streams;
-    let wnd = opts.wnd;
-    let peer = peer_remote_prefix();
-    // Remote generates KEY (banner). Local uses banner unless -k/BBX_KEY overrides.
-    let cmd = format!(
-        "{peer}{} sink -l 0.0.0.0:0{z} -o {} -s {streams} -w {wnd} {ce}{}{pf}{xf}",
-        shell_quote(bin),
-        shell_quote(rpath),
-        resume_flag(opts.resume)
-    );
-    let (mut agent, port, banner_key, resume_from) =
-        ssh_start_banner(remote, &cmd, opts.crypt, opts.resume, None)?;
-    let key = if opts.crypt {
-        Some(fixed_key.or(banner_key).ok_or("encrypt: no session key from peer")?)
+    local: &str,
+    stage: &mut Stage,
+) -> Result<(), Fail> {
+    // Local problems first: no point in starting ssh for a missing file.
+    let run: Box<dyn FnOnce(Vec<Conn>) -> Result<(), Fail>> = if push {
+        let listing = list(Path::new(local), f.recurse)?;
+        let o = source_opts(f);
+        Box::new(move |c| run_source(c, listing, o))
     } else {
-        None
+        let dest = open_dest(local, f.recurse)?;
+        let o = sink_opts(f, local);
+        Box::new(move |c| run_sink(c, dest, o))
     };
-    let host = host_only(remote);
-    let addr = format!("{host}:{port}");
-    if !opts.json {
-        eprintln!(
-            "bbx: push {local_src} → {remote}:{rpath} via {addr} streams={streams} resume_from={resume_from} crypt={}",
-            opts.crypt
-        );
-    }
-    let r = run_source_connect(
-        &addr,
-        local_src,
-        opts.streams,
-        opts.wnd,
-        opts.progress,
-        opts.check,
-        opts.crypt,
-        key,
-        resume_from,
-        opts.json,
-        opts.preserve,
-        opts.rate,
-    );
-    finish_agent(&mut agent, r, "push remote sink")
-}
+    *stage = Stage::Setup;
+    let key = f.key.unwrap_or_else(random32);
+    // Push dials the remote and pull listens here, unless -z swaps that.
+    let we_dial = push != f.reverse;
+    let hello =
+        Hello { streams: f.streams, crypt: f.crypt, dialer_is_source: push == we_dial };
+    let role = if push { "remote sink" } else { "remote source" };
+    let say = |via: &str| {
+        if !f.json {
+            let (a, b) = (local.to_string(), format!("{remote}:{rpath}"));
+            let (verb, from, to) = if push { ("push", a, b) } else { ("pull", b, a) };
+            eprintln!("bbx: {verb} {from} → {to} {via} streams={}", f.streams);
+        }
+    };
 
-pub(crate) fn cp_push_reverse(
-    bin: &str,
-    remote: &str,
-    rpath: &str,
-    local_src: &str,
-    opts: TransferOpts,
-    port_range: Option<(u16, u16)>,
-    fixed_key: Option<[u8; 32]>,
-) -> Result<(), String> {
-    let resume_from = if opts.resume {
-        remote_file_len(remote, rpath)?
+    if we_dial {
+        let host = host_only(remote);
+        if !f.crypt {
+            cleartext_allowed(host)?;
+        }
+        let cmd = agent_command(f, push, rpath, "0.0.0.0:0", true);
+        let (mut agent, port) = ssh_start_banner(remote, &cmd, &key)?;
+        let addr = format!("{host}:{port}");
+        say(&format!("via {addr}"));
+        let r = dial_streams(&addr, f.wnd, hello, &key).and_then(|c| {
+            *stage = Stage::Up;
+            run(c)
+        });
+        finish_agent(&mut agent, r, role)
     } else {
-        0
-    };
-    ensure_local_peer_default(remote, opts.crypt)?;
-    let listener = bind_ephemeral(port_range)?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let advertise = advertise_ip(Some(remote));
-    let addr = format!("{advertise}:{port}");
-    let key = if opts.crypt {
-        Some(fixed_key.unwrap_or_else(gen_key))
-    } else {
-        None
-    };
-    let ce = ce_flags(opts.check, opts.crypt);
-    let pf = preserve_flag(opts.preserve);
-    let xf = rate_flag(opts.rate);
-    let streams = opts.streams;
-    let wnd = opts.wnd;
-    let key_arg = if key.is_some() { " --key-stdin" } else { "" };
-    let cmd = format!(
-        "{} sink{key_arg} -a {} -o {} -s {streams} -w {wnd} {ce}{}{pf}{xf}",
-        shell_quote(bin),
-        shell_quote(&addr),
-        shell_quote(rpath),
-        resume_flag(opts.resume)
-    );
-    if !opts.json {
-        eprintln!(
-            "bbx: push -z {local_src} → {remote}:{rpath} dials {addr} resume_from={resume_from}"
-        );
-    }
-    let mut agent = ssh_spawn(remote, &cmd, key.as_ref())?;
-    let r = {
-        let mut agent_gone = || {
-            if agent.saw_old_agent() {
-                return Some(OLD_AGENT_MSG.to_string());
-            }
-            match agent.child.try_wait() {
-                Ok(Some(st)) => Some(format!("remote sink exited {st}")),
-                Ok(None) => None,
-                Err(e) => Some(format!("remote sink wait: {e}")),
-            }
+        ensure_local_peer_default(remote, f.crypt)?;
+        let listener = bind_ephemeral(f.port_range)?;
+        let at = listener.local_addr().map_err(|e| e.to_string())?;
+        if !f.crypt {
+            cleartext_allowed(&at.ip().to_string())?;
+        }
+        let ip = advertise_ip(Some(remote));
+        let addr = if ip.contains(':') {
+            format!("[{ip}]:{}", at.port())
+        } else {
+            format!("{ip}:{}", at.port())
         };
-        run_source_with_listener(
-            listener,
-            local_src,
-            opts.streams,
-            opts.wnd,
-            opts.progress,
-            opts.check,
-            opts.crypt,
-            key,
-            resume_from,
-            opts.json,
-            opts.preserve,
-            opts.rate,
-            Some(&mut agent_gone),
-        )
-    };
-    finish_agent(&mut agent, r, "push -z remote sink")
-}
-
-pub(crate) fn cp_pull_forward(
-    bin: &str,
-    remote: &str,
-    rpath: &str,
-    local_dst: &str,
-    opts: TransferOpts,
-    port_range: Option<(u16, u16)>,
-    fixed_key: Option<[u8; 32]>,
-) -> Result<(), String> {
-    ensure_local_peer_default(remote, opts.crypt)?;
-    let listener = bind_ephemeral(port_range)?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let advertise = advertise_ip(Some(remote));
-    let addr = format!("{advertise}:{port}");
-    let key = if opts.crypt {
-        Some(fixed_key.unwrap_or_else(gen_key))
-    } else {
-        None
-    };
-    let ce = ce_flags(opts.check, opts.crypt);
-    let pf = preserve_flag(opts.preserve);
-    let xf = rate_flag(opts.rate);
-    let streams = opts.streams;
-    let wnd = opts.wnd;
-    let key_arg = if key.is_some() { " --key-stdin" } else { "" };
-    let rf = if opts.resume {
-        std::fs::metadata(local_dst).map(|m| m.len()).unwrap_or(0)
-    } else {
-        0
-    };
-    let rarg = if opts.resume && rf > 0 {
-        format!(" -R {rf}")
-    } else {
-        String::new()
-    };
-    let cmd = format!(
-        "{} source{key_arg} -a {} -i {} -s {streams} -w {wnd} {ce}{rarg}{pf}{xf}",
-        shell_quote(bin),
-        shell_quote(&addr),
-        shell_quote(rpath)
-    );
-    if !opts.json {
-        eprintln!("bbx: pull {remote}:{rpath} → {local_dst} listen={addr} resume_from={rf}");
-    }
-    let mut agent = ssh_spawn(remote, &cmd, key.as_ref())?;
-    let r = {
-        let mut agent_gone = || {
-            if agent.saw_old_agent() {
-                return Some(OLD_AGENT_MSG.to_string());
-            }
-            match agent.child.try_wait() {
-                Ok(Some(st)) => Some(format!("remote source exited {st}")),
-                Ok(None) => None,
-                Err(e) => Some(format!("remote source wait: {e}")),
-            }
+        say(&format!("listen={addr}"));
+        let mut agent = ssh_spawn(remote, &agent_command(f, push, rpath, &addr, false), Some(&key))?;
+        let r = {
+            let mut gone = || agent_exit(&mut agent, role);
+            accept_streams(&listener, f.wnd, role_here(push), hello, &key, Some(&mut gone))
         };
-        run_sink_with_listener(
-            listener,
-            local_dst,
-            opts.streams,
-            opts.wnd,
-            opts.check,
-            opts.progress,
-            opts.crypt,
-            key,
-            opts.resume,
-            opts.json,
-            opts.rate,
-            Some(&mut agent_gone),
-        )
-    };
-    finish_agent(&mut agent, r, "pull remote source")
-}
-
-pub(crate) fn cp_pull_reverse(
-    bin: &str,
-    remote: &str,
-    rpath: &str,
-    local_dst: &str,
-    opts: TransferOpts,
-    port_range: Option<(u16, u16)>,
-    fixed_key: Option<[u8; 32]>,
-) -> Result<(), String> {
-    let ce = ce_flags(opts.check, opts.crypt);
-    let z = z_flag(port_range);
-    let pf = preserve_flag(opts.preserve);
-    let xf = rate_flag(opts.rate);
-    let streams = opts.streams;
-    let wnd = opts.wnd;
-    let rf = if opts.resume {
-        std::fs::metadata(local_dst).map(|m| m.len()).unwrap_or(0)
-    } else {
-        0
-    };
-    let rarg = if opts.resume && rf > 0 {
-        format!(" -R {rf}")
-    } else {
-        String::new()
-    };
-    let send_key = fixed_key.filter(|_| opts.crypt);
-    let key_arg = if send_key.is_some() { " --key-stdin" } else { "" };
-    let peer = peer_remote_prefix();
-    let cmd = format!(
-        "{peer}{} source{key_arg} -l 0.0.0.0:0{z} -i {} -s {streams} -w {wnd} {ce}{rarg}{pf}{xf}",
-        shell_quote(bin),
-        shell_quote(rpath)
-    );
-    let (mut agent, port, banner_key, _) =
-        ssh_start_banner(remote, &cmd, opts.crypt, false, send_key.as_ref())?;
-    let key = if opts.crypt {
-        Some(fixed_key.or(banner_key).ok_or("encrypt: no session key from peer")?)
-    } else {
-        None
-    };
-    let host = host_only(remote);
-    let addr = format!("{host}:{port}");
-    if !opts.json {
-        eprintln!("bbx: pull -z {remote}:{rpath} → {local_dst} via {addr} resume_from={rf}");
+        drop(listener);
+        let r = r.and_then(|c| {
+            *stage = Stage::Up;
+            run(c)
+        });
+        finish_agent(&mut agent, r, role)
     }
-    let r = run_sink_connect(
-        &addr,
-        local_dst,
-        opts.streams,
-        opts.wnd,
-        opts.check,
-        opts.progress,
-        opts.crypt,
-        key,
-        opts.resume,
-        opts.json,
-        opts.rate,
-    );
-    finish_agent(&mut agent, r, "pull -z remote source")
 }
 
-pub(crate) fn remote_file_len(remote: &str, path: &str) -> Result<u64, String> {
-    let out = Command::new("ssh")
-        .arg(remote)
-        .arg(format!(
-            "stat -c %s {} 2>/dev/null || echo 0",
-            shell_quote(path)
-        ))
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| format!("ssh stat: {e}"))?;
-    let s = String::from_utf8_lossy(&out.stdout);
-    s.trim()
-        .lines()
-        .last()
-        .unwrap_or("0")
-        .parse()
-        .map_err(|_| format!("bad remote size: {s:?}"))
+fn role_here(push: bool) -> &'static str {
+    if push {
+        "source"
+    } else {
+        "sink"
+    }
 }

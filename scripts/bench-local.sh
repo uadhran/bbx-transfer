@@ -24,14 +24,15 @@ run_one() {
   "$BIN" sink -l 127.0.0.1:0 -o "$OUT" -s "$s" -C -E >"$PORTF" &
   local spid=$!
   for _ in $(seq 1 100); do
-    grep -q '^PORT ' "$PORTF" 2>/dev/null && break
+    grep -q '^KEY ' "$PORTF" 2>/dev/null && break
     sleep 0.02
   done
   local port
   port=$(awk '/^PORT/{print $2; exit}' "$PORTF")
   local t0 t1
   t0=$(date +%s.%N)
-  "$BIN" source -a "127.0.0.1:$port" -i "$IN" -s "$s" -C -E >/dev/null
+  BBX_KEY=$(awk '/^KEY /{print $2; exit}' "$PORTF") \
+    "$BIN" source -a "127.0.0.1:$port" -i "$IN" -s "$s" -C -E >/dev/null
   wait "$spid"
   t1=$(date +%s.%N)
   python3 - "$t0" "$t1" "$SIZE_MB" "$s" <<'PY'

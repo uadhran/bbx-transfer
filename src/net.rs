@@ -1,12 +1,14 @@
 //! Networking: address policy, binding, dialing/accepting streams, advertise-IP discovery, IO timeouts.
 
-use crate::{CONNECT_TIMEOUT, IO_TIMEOUT_SECS, SID_TAG_LEN};
-use crate::crypto::stream_id_tag;
-use crate::util::write_u32;
+use crate::link::{handshake_accept, handshake_dial, random32, Conn, Fail, Hello};
+use crate::{CONNECT_TIMEOUT, IO_TIMEOUT_SECS};
+use std::collections::VecDeque;
 use std::env;
-use std::io::{ErrorKind, Read, Write};
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Cleartext (-E) is loopback-only unless `BBX_ALLOW_CLEAR=1`.
@@ -219,30 +221,20 @@ pub(crate) fn io_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Compare MAC tags without an early exit, so timing does not reveal a prefix match.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// Wrap a socket error with stream context, and name a timeout for what it is.
-/// A read/write timeout surfaces as WouldBlock (EAGAIN) on Unix.
-pub(crate) fn io_err(stream_id: u32, op: &str, e: std::io::Error) -> String {
-    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
-        format!("stream {stream_id} {op} timed out after {}s (peer stalled or dead)", io_timeout().as_secs())
-    } else {
-        format!("stream {stream_id} {op}: {e}")
-    }
-}
-
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_HANDSHAKE_REJECTS: u32 = 32;
-/// How often a cp listener rechecks the SSH child while accept() is idle.
-const AGENT_POLL: Duration = Duration::from_secs(1);
+/// For the whole handshake. They run in parallel, so a silent connection holds nobody up.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Often, because the other end may have a much shorter timeout.
+pub(crate) const PING_EVERY: Duration = Duration::from_secs(2);
+/// Rejections printed one by one. Later ones, such as from a port scan, are only counted.
+const REJECTS_SHOWN: u32 = 10;
+/// How often the accept loop looks at finished handshakes and the SSH child.
+const ACCEPT_POLL: Duration = Duration::from_millis(20);
+/// Handshakes running at once, so idle connections cannot pile up threads.
+const MAX_PENDING: usize = 128;
 
 /// Bound `accept()` so a listening side with no dialer doesn't block forever.
 /// SO_RCVTIMEO makes accept() return WouldBlock after the timeout on Unix.
 /// A zero timeval means "block forever" on Linux, so callers must pass a non-zero timeout.
-#[cfg(unix)]
 pub(crate) fn set_accept_timeout(l: &TcpListener, timeout: Duration) {
     use std::os::unix::io::AsRawFd;
     // musl libc deprecates time_t alias; field is still the socket API type.
@@ -262,46 +254,56 @@ pub(crate) fn set_accept_timeout(l: &TcpListener, timeout: Duration) {
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn set_accept_timeout(_l: &TcpListener, _timeout: Duration) {}
-
-pub(crate) fn accept_err(
-    role: &str,
-    e: std::io::Error,
-    filled: usize,
-    streams: usize,
-    rejected: u32,
-) -> String {
-    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
-        format!(
-            "{role} accept timed out after {}s ({filled}/{streams} streams, {rejected} rejected)",
-            io_timeout().as_secs()
-        )
-    } else {
-        format!("{role} accept: {e}")
+fn resolve(addr: &str) -> Result<Vec<SocketAddr>, Fail> {
+    match addr.to_socket_addrs() {
+        Ok(it) => {
+            let v: Vec<_> = it.collect();
+            if v.is_empty() {
+                Err(Fail::local(format!("{addr}: no address")))
+            } else {
+                Ok(v)
+            }
+        }
+        // Not permanent during a retry: name lookups fail while the network is down.
+        Err(e) => Err(Fail::local(format!("{addr}: {e}"))),
     }
 }
 
-/// Dialer → accepter: u32 LE stream id; with crypt, +16-byte PSK MAC (SID tag).
+/// Open and authenticate all streams at once, so many streams cost no extra round trips.
 pub(crate) fn dial_streams(
     addr: &str,
-    streams: usize,
     wnd: usize,
-    psk: Option<&[u8; 32]>,
-) -> Result<Vec<TcpStream>, String> {
-    let dest: SocketAddr = addr.parse::<SocketAddr>().map_err(|e| e.to_string())?;
-    let mut conns = Vec::with_capacity(streams);
-    for i in 0..streams {
-        let mut s = TcpStream::connect_timeout(&dest, CONNECT_TIMEOUT)
-            .map_err(|e| format!("connect[{i}]: {e}"))?;
-        tune(&s, wnd);
-        write_u32(&mut s, i as u32).map_err(|e| format!("stream-id write[{i}]: {e}"))?;
-        if let Some(k) = psk {
-            let tag = stream_id_tag(k, i as u32);
-            s.write_all(&tag)
-                .map_err(|e| format!("stream-id mac write[{i}]: {e}"))?;
+    h: Hello,
+    psk: &[u8; 32],
+) -> Result<Vec<Conn>, Fail> {
+    let dests = resolve(addr)?;
+    let session = random32();
+    let one = |id: usize| -> Result<(Conn, [u8; 32]), Fail> {
+        let mut last = Fail::net("no address");
+        for d in &dests {
+            match TcpStream::connect_timeout(d, CONNECT_TIMEOUT) {
+                Ok(s) => {
+                    tune(&s, wnd);
+                    return handshake_dial(s, id as u32, h, psk, &session);
+                }
+                Err(e) => last = Fail::net(format!("connect {d}: {e}")),
+            }
         }
-        conns.push(s);
+        Err(last)
+    };
+    let results: Vec<_> = thread::scope(|sc| {
+        let one = &one;
+        let t: Vec<_> = (0..h.streams).map(|i| sc.spawn(move || one(i))).collect();
+        t.into_iter().map(|t| t.join().expect("dial thread")).collect()
+    });
+    let mut conns = Vec::with_capacity(h.streams);
+    let mut peer = None;
+    for r in results {
+        let (c, p) = r?;
+        if *peer.get_or_insert(p) != p {
+            return Err(Fail::local("streams reached different sessions"));
+        }
+        conns.push(c);
     }
     Ok(conns)
 }
@@ -445,53 +447,21 @@ pub(crate) fn ensure_local_peer_default(remote: &str, crypt: bool) -> Result<(),
     }
 }
 
-fn read_handshake(s: &mut TcpStream, streams: usize, psk: Option<&[u8; 32]>) -> Result<usize, String> {
-    let mut buf = [0u8; 4];
-    match s.read_exact(&mut buf) {
-        Ok(()) => {}
-        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            return Err("handshake timed out".into());
-        }
-        Err(e) => return Err(format!("stream-id read: {e}")),
-    }
-    let id = u32::from_le_bytes(buf) as usize;
-    if id >= streams {
-        return Err(format!("bad stream id {id}"));
-    }
-    if let Some(k) = psk {
-        let mut tag = [0u8; SID_TAG_LEN];
-        match s.read_exact(&mut tag) {
-            Ok(()) => {}
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return Err("handshake timed out".into());
-            }
-            Err(e) => return Err(format!("stream-id mac read: {e}")),
-        }
-        let expect = stream_id_tag(k, id as u32);
-        if !ct_eq(&tag, &expect) {
-            return Err(format!("bad stream-id MAC for id {id}"));
-        }
-    }
-    Ok(id)
-}
-
 fn note_reject(
     role: &str,
     ip: IpAddr,
     reason: &str,
     rejected: &mut u32,
     last: &mut String,
-) -> Result<(), String> {
-    eprintln!("bbx: {role} rejected {ip}: {reason}");
+) {
     *rejected += 1;
-    *last = format!("{ip}: {reason}");
-    if *rejected >= MAX_HANDSHAKE_REJECTS {
-        Err(format!(
-            "{role} rejected {MAX_HANDSHAKE_REJECTS} connections; last {last}"
-        ))
-    } else {
-        Ok(())
+    if *rejected <= REJECTS_SHOWN {
+        eprintln!("bbx: {role} rejected {ip}: {reason}");
     }
+    if *rejected == REJECTS_SHOWN {
+        eprintln!("bbx: {role}: further rejections are not shown");
+    }
+    *last = format!("{ip}: {reason}");
 }
 
 fn deadline_err(role: &str, filled: usize, streams: usize, rejected: u32) -> String {
@@ -501,127 +471,162 @@ fn deadline_err(role: &str, filled: usize, streams: usize, rejected: u32) -> Str
     )
 }
 
-fn remain_expired(left: Duration) -> bool {
-    // Linux: SO_RCVTIMEO of zero waits forever, so a sub-microsecond remainder is expired.
-    left.as_secs() == 0 && left.subsec_micros() == 0
-}
-
-fn accept_timed_out(e: &std::io::Error) -> bool {
+fn would_block(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
+/// A finished handshake: the connection, its stream id and the dialer's session.
+type Handshake = (u64, IpAddr, Result<(Conn, usize, [u8; 32]), Fail>);
+
+/// Collect one authenticated connection per stream. Bad connections are dropped, not fatal.
 pub(crate) fn accept_streams(
     listener: &TcpListener,
-    streams: usize,
     wnd: usize,
     role: &str,
-    psk: Option<&[u8; 32]>,
-    mut agent_gone: Option<&mut dyn FnMut() -> Option<String>>,
-) -> Result<Vec<TcpStream>, String> {
-    let deadline = Instant::now() + io_timeout();
+    h: Hello,
+    psk: &[u8; 32],
+    mut agent_gone: Option<&mut dyn FnMut() -> Option<Fail>>,
+) -> Result<Vec<Conn>, Fail> {
+    let mut deadline = Instant::now() + io_timeout();
     let allow = peer_allowlist()?;
-    let mut slots: Vec<Option<TcpStream>> = (0..streams).map(|_| None).collect();
+    let session = random32();
+    let mut slots: Vec<Option<Conn>> = (0..h.streams).map(|_| None).collect();
     let mut filled = 0usize;
     let mut rejected = 0u32;
-    let mut last_reject = String::new();
-    while filled < streams {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if remain_expired(left) {
-            return Err(deadline_err(role, filled, streams, rejected));
-        }
-        let wait = if agent_gone.is_some() {
-            AGENT_POLL.min(left)
-        } else {
-            left
-        };
-        if remain_expired(wait) {
-            return Err(deadline_err(role, filled, streams, rejected));
-        }
-        set_accept_timeout(listener, wait);
-        let (mut s, peer) = match listener.accept() {
-            Ok(v) => v,
-            Err(e) if accept_timed_out(&e) => {
-                // Only an idle accept. A queued connection returns Ok and must be taken.
-                let agent_msg = match agent_gone.as_mut() {
-                    Some(gone) => gone(),
-                    None => None,
-                };
-                if let Some(msg) = agent_msg {
-                    return Err(if last_reject.is_empty() {
-                        msg
+    let mut last = String::new();
+    let mut dialer: Option<[u8; 32]> = None;
+    // Oldest first. When full, the oldest makes room, so idle connections cannot block real ones.
+    let mut pending: VecDeque<(u64, TcpStream)> = VecDeque::new();
+    let mut next = 0u64;
+    let (tx, rx) = mpsc::channel::<Handshake>();
+    set_accept_timeout(listener, ACCEPT_POLL);
+    while filled < h.streams {
+        while let Ok((n, ip, r)) = rx.try_recv() {
+            pending.retain(|p| p.0 != n);
+            let reason = match r {
+                Err(f) => f.msg,
+                Ok((conn, id, from)) => {
+                    if *dialer.get_or_insert(from) != from {
+                        "belongs to a different session".to_string()
+                    } else if slots[id].is_some() {
+                        format!("duplicate stream id {id}")
                     } else {
-                        format!("{msg}; last {last_reject}")
-                    });
+                        slots[id] = Some(conn);
+                        filled += 1;
+                        continue;
+                    }
                 }
-                let left_now = deadline.saturating_duration_since(Instant::now());
-                if agent_gone.is_none() || remain_expired(left_now) {
-                    return Err(deadline_err(role, filled, streams, rejected));
+            };
+            note_reject(role, ip, &reason, &mut rejected, &mut last);
+        }
+        if filled == h.streams {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(Fail::net(deadline_err(role, filled, h.streams, rejected)));
+        }
+        let (s, peer) = match listener.accept() {
+            Ok(v) => v,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if would_block(&e) => {
+                // Only when idle: a queued connection or handshake must be taken first.
+                if pending.is_empty() {
+                    if let Some(mut f) = agent_gone.as_mut().and_then(|gone| gone()) {
+                        if !last.is_empty() {
+                            f.msg = format!("{}; last {last}", f.msg);
+                        }
+                        return Err(f);
+                    }
+                    // The remote end may still be listing a large folder. While it runs, only
+                    // it can say that nothing will come.
+                    if agent_gone.is_some() && filled == 0 {
+                        deadline = Instant::now() + io_timeout();
+                    }
+                    if slots.iter().flatten().any(|c| hung_up(&c.sock)) {
+                        let mut m = format!("peer left with {filled}/{} streams open", h.streams);
+                        if !last.is_empty() {
+                            m = format!("{m}; last {last}");
+                        }
+                        return Err(Fail::net(m));
+                    }
                 }
                 continue;
             }
-            Err(e) => return Err(accept_err(role, e, filled, streams, rejected)),
+            Err(e) => return Err(Fail::local(format!("{role} accept: {e}"))),
         };
         let ip = peer.ip();
-        if let Some(ref allow) = allow {
-            if !allow.iter().any(|a| same_ip(*a, ip)) {
-                let reason = format!(
-                    "not in peer allowlist (set BBX_PEER_ALLOW=any, or add {ip} to BBX_PEER_ALLOW)"
-                );
-                note_reject(role, ip, &reason, &mut rejected, &mut last_reject)?;
-                continue;
+        if allow.as_ref().is_some_and(|a| !a.iter().any(|a| same_ip(*a, ip))) {
+            let reason = format!(
+                "not in peer allowlist (set BBX_PEER_ALLOW=any, or add {ip} to BBX_PEER_ALLOW)"
+            );
+            note_reject(role, ip, &reason, &mut rejected, &mut last);
+            continue;
+        }
+        let Ok(handle) = s.try_clone() else { continue };
+        if pending.len() >= MAX_PENDING {
+            if let Some((_, old)) = pending.pop_front() {
+                let _ = old.shutdown(std::net::Shutdown::Both);
             }
         }
-        let _ = s.set_read_timeout(Some(HANDSHAKE_TIMEOUT.min(left)));
-        match read_handshake(&mut s, streams, psk) {
-            Ok(id) => {
-                if slots[id].is_some() {
-                    note_reject(
-                        role,
-                        ip,
-                        &format!("duplicate stream id {id}"),
-                        &mut rejected,
-                        &mut last_reject,
-                    )?;
-                    continue;
-                }
-                tune(&s, wnd);
-                slots[id] = Some(s);
-                filled += 1;
-            }
-            Err(reason) => {
-                note_reject(role, ip, &reason, &mut rejected, &mut last_reject)?;
-            }
-        }
+        next += 1;
+        let n = next;
+        pending.push_back((n, handle));
+        tune(&s, wnd);
+        let (tx, psk) = (tx.clone(), *psk);
+        thread::spawn(move || {
+            let _ = tx.send((n, ip, handshake_accept(s, h, &psk, &session)));
+        });
     }
     Ok(slots.into_iter().map(|s| s.expect("filled")).collect())
 }
 
+/// Whether the peer closed its side, even if unread data is still queued.
+fn hung_up(s: &TcpStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    #[cfg(target_os = "linux")]
+    const GONE: libc::c_short = libc::POLLRDHUP;
+    #[cfg(not(target_os = "linux"))]
+    const GONE: libc::c_short = 0;
+    let mut p = libc::pollfd { fd: s.as_raw_fd(), events: GONE, revents: 0 };
+    // SAFETY: one valid pollfd, and a zero timeout returns at once.
+    let n = unsafe { libc::poll(&mut p, 1, 0) };
+    n > 0 && p.revents & (GONE | libc::POLLHUP | libc::POLLERR) != 0
+}
+
+/// Bytes written to `s` that the peer has not confirmed yet.
+pub(crate) fn unconfirmed(s: &TcpStream) -> u64 {
+    use std::os::unix::io::AsRawFd;
+    let mut n: libc::c_int = 0;
+    // SAFETY: a valid fd, and TIOCOUTQ writes one c_int.
+    let r = unsafe { libc::ioctl(s.as_raw_fd(), libc::TIOCOUTQ, &mut n) };
+    if r == 0 { n.max(0) as u64 } else { 0 }
+}
+
+/// Buffers, and limits so the kernel reports a dead connection even when we only wait.
 pub(crate) fn tune(s: &TcpStream, wnd: usize) {
+    use std::os::unix::io::AsRawFd;
     let _ = s.set_nodelay(true);
-    let t = io_timeout();
-    let _ = s.set_read_timeout(Some(t));
-    let _ = s.set_write_timeout(Some(t));
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd = s.as_raw_fd();
-        let v = wnd as libc::c_int;
+    let set = |level: libc::c_int, name: libc::c_int, v: libc::c_int| {
+        // SAFETY: valid fd and a c_int option value.
         unsafe {
             libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                &v as *const _ as *const _,
-                std::mem::size_of_val(&v) as libc::socklen_t,
-            );
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &v as *const _ as *const _,
+                s.as_raw_fd(),
+                level,
+                name,
+                &v as *const _ as *const libc::c_void,
                 std::mem::size_of_val(&v) as libc::socklen_t,
             );
         }
+    };
+    let wnd = wnd.min(libc::c_int::MAX as usize) as libc::c_int;
+    set(libc::SOL_SOCKET, libc::SO_RCVBUF, wnd);
+    set(libc::SOL_SOCKET, libc::SO_SNDBUF, wnd);
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    #[cfg(target_os = "linux")]
+    {
+        let ms = io_timeout().as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 30);
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10);
+        set(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, ms);
     }
-    let _ = wnd;
 }

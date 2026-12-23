@@ -1,104 +1,95 @@
 # bbx — simple commands
 
-**Rule:** same bbx version on both machines (check with `bbx -V`). Use **musl** build for remotes.
+**Rule:** the same bbx version on both machines (check with `bbx -V`). Version 2 does not talk to
+version 1. Use the **musl** build for remotes.
 
 ```bash
-# once per shell (point at your local build or install path)
-export BBX=./target/x86_64-unknown-linux-musl/release/bbx
-# path to bbx *on the remote host*
-export BBX_REMOTE=/path/to/bbx
+# once per shell
+export BBX=./target/x86_64-unknown-linux-musl/release/bbx   # bbx on this machine
+export BBX_REMOTE=/path/to/bbx                              # bbx on the remote host
+HOST=user@host
 ```
 
----
-
-## Install remote (once)
+## Install on the remote (once)
 
 ```bash
-./scripts/install-remote.sh user@host /path/to/bbx
-# example: ./scripts/install-remote.sh user@host ~/bin/bbx
+./scripts/install-remote.sh $HOST /path/to/bbx
 ```
 
----
-
-## Push (local → remote)
+## Push and pull one file
 
 ```bash
-$BBX cp -s 8 -P 1 \
-  /local/path/file \
-  user@host:/remote/path/file
+$BBX cp -P 1 /local/path/file $HOST:/remote/path/file    # push
+$BBX cp -P 1 $HOST:/remote/path/file /local/path/file    # pull
 ```
 
-## Pull (remote → local)
+Give the full file path as the destination, not only the folder.
+
+## The copy stopped halfway
+
+Run the same command again. It continues where it stopped.
+
+To let bbx reconnect by itself, for example for a long copy overnight:
 
 ```bash
-$BBX cp -s 8 -P 1 \
-  user@host:/remote/path/file \
-  /local/path/file
+$BBX cp --retry 10 -P 1 $HOST:/remote/big.zst /local/big.zst
 ```
 
----
+To ignore what was already copied, add `--fresh`.
 
-## Flags you actually use
+## Folders
+
+```bash
+$BBX cp -r -P 1 $HOST:/remote/folder /local/folder
+```
+
+Run it again with `-A` to send only what changed since the last copy:
+
+```bash
+$BBX cp -r -A -P 1 $HOST:/remote/folder /local/folder
+```
+
+`-A` reads both copies in full to compare them. It never deletes files.
+
+## Useful flags
 
 | Flag | Meaning |
 |------|---------|
-| `-s 8` | 8 streams (good default). On a slow long-distance link also try `-s 16`: it was about 14% faster on ours, and `-s 32` added nothing |
-| `-P 1` | progress every 1s |
-| *(default)* | encrypt + BLAKE3 check (keep this) |
-| `-A` | resume partial dest |
-| `-r` | whole directory (slow if many tiny files) |
+| `-P 1` | progress every second |
+| `--retry 5` | reconnect and resume after a dropped connection |
+| `-A` | send only what differs from the existing destination |
+| `--verify` | read the result back from disk before finishing |
+| `--preserve` | keep mode and modification time |
+| `-s 16` | more streams than the default 8. On our long-distance link 16 was about 14% faster than 8 with bbx 1.1.3, and 32 added nothing |
+| `-x 10M` | at most 10 MiB per second |
 | `-Z 50000-50063` | firewall port range |
 
----
+## Trusted network only: no hashes, no encryption
 
-## Example: set host + dirs once
-
-```bash
-export BBX=./target/x86_64-unknown-linux-musl/release/bbx
-export BBX_REMOTE=~/bin/bbx
-HOST=user@host
-RDIR=/remote/data
-LDIR=/local/data
-
-# pull one file
-$BBX cp -s 8 -P 1 \
-  "$HOST:$RDIR/example.csv.zst" \
-  "$LDIR/example.csv.zst"
-
-# push one file
-$BBX cp -s 8 -P 1 \
-  "$LDIR/example.clean.csv" \
-  "$HOST:$RDIR/example.clean.csv"
-```
-
----
-
-## Trusted LAN only: no hash, no encryption
-
-`-C -E` turns off both the BLAKE3 check and encryption. The data then has no
-authentication either: anyone who can reach the port can feed or read the
-file. Use it only on a network you trust. Off loopback it also needs
-`BBX_ALLOW_CLEAR=1`:
+`-C -E` turns off the chunk hashes and encryption. The key still decides who may connect, but anyone on the
+path can read and change the data. Off loopback it also needs `BBX_ALLOW_CLEAR=1`:
 
 ```bash
-BBX_ALLOW_CLEAR=1 $BBX cp -s 8 -P 1 -C -E /local/file user@host:/remote/file
+BBX_ALLOW_CLEAR=1 $BBX cp -P 1 -C -E /local/file $HOST:/remote/file
 ```
 
----
+## Clean up a copy you gave up on
 
-## Optional alias (add to `~/.bashrc`)
+An unfinished copy is kept as a hidden file next to the destination:
 
 ```bash
-alias bbx='/path/to/bbx'   # local binary
-export BBX_REMOTE=/path/to/bbx   # remote binary path
+ls -la /local/path/.file.bbx.partial
+rm /local/path/.file.bbx.partial
 ```
 
-Then: `bbx cp -s 8 -P 1 local user@host:remote`
+## By hand, without SSH
 
----
+```bash
+bbx sink -l 0.0.0.0:50000 -o /data/file                     # prints PORT and KEY
+BBX_KEY=<the key> bbx source -a host:50000 -i /data/file    # on the other machine
+```
 
-## Don’t
+## Don't
 
-- Mix different bbx versions on the two ends  
-- Use `-r` for thousands of tiny files → use **rsync**  
-- Put only a directory as dest for a single file → use **full file path**  
+- Mix bbx 1.x and 2.x on the two ends.
+- Use `-r` to mirror with deletes: use **rsync**.

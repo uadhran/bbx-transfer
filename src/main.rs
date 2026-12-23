@@ -28,7 +28,10 @@ fn main() {
         }
     };
     if let Err(e) = rc {
-        eprintln!("bbx: {e}");
+        // Empty when the problems were already listed one by one.
+        if !e.0.is_empty() {
+            eprintln!("bbx: {}", e.0);
+        }
         std::process::exit(1);
     }
 }

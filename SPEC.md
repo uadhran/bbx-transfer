@@ -1,144 +1,165 @@
-# BBX2 wire protocol
+# BBX3 wire protocol
 
-Version **2**. Not compatible with bbcp.
+Protocol number **3**, used by bbx 2.x. Not compatible with bbx 1.x (`BBX2`) or bbcp.
 
-## Roles
+All integers are little-endian. `u32`, `u64` and `i64` have their usual sizes.
+
+## 1. Roles and streams
 
 | Role | Meaning |
 |------|---------|
-| **source** | Reads file, sends bytes |
-| **sink** | Receives bytes, writes file |
+| **source** | Reads files and sends them |
+| **sink** | Receives files and writes them |
 
-Either side may **listen** or **connect** (forward vs reverse).
+Either role may listen (the *accepter*) or connect (the *dialer*).
 
-## Streams
+A session is **N** TCP connections, N = 1 to 64, and copies one file or one folder.
+Stream **0** carries control messages in both directions, and file data like any other stream.
+The sink writes only on stream 0.
 
-- Exactly **N** TCP connections (N = 1..64).
-- **Dialer** writes `u32 LE stream_id` (0..N-1); **accepter** reorders by id (TCP accept order is not stream order).
-- **With `FLAG_CRYPT` / encrypt session:** after the u32, dialer appends a **16-byte SID tag** = first 16 bytes of `BLAKE3 keyed_hash(PSK, "SID\0" ‖ stream_id_le)`. Accepter verifies under the same OOB PSK. Cleartext sessions send only the u32.
-- Stream **0** is control (header + range 0 payload).
-- Streams **1..N-1** carry only their range payload.
-- File size `S` split into N exclusive ranges (sizes differ by ≤1).
+## 2. Session key
 
-## Control header (stream 0)
+Every session has a 32-byte pre-shared key (PSK), also when encryption is off.
+`bbx cp` creates it and gives it to the remote agent over SSH, on standard input or as the
+listener's `KEY` line. It never appears on a command line that bbx builds.
 
-Little-endian integers.
+## 3. Handshake, once per stream
 
-| Field | Size | Notes |
-|-------|------|--------|
-| magic | 4 | `BBX2` |
-| flags | u32 | bit0 `FLAG_BLAKE3` (1), bit1 `FLAG_CRYPT` (2), bit2 `FLAG_RESUME` (4), bit3 `FLAG_PRESERVE` (8) |
-| size | u64 | **full** file bytes |
-| streams | u32 | N |
-| resume_from | u64 | if `FLAG_RESUME`; start offset (prefix already on sink) |
-| salt | 32 | if `FLAG_CRYPT`; random per transfer (clear — needed to derive AEAD key) |
-| sealed_meta | var | if `FLAG_CRYPT`: `u32 LE len` ‖ AEAD ciphertext of sensitive fields |
-| blake3 | 32 | if `FLAG_BLAKE3` and **not** crypt (clear); under crypt, inside sealed_meta |
-| mode | u32 | if `FLAG_PRESERVE` and **not** crypt; under crypt, inside sealed_meta |
-| mtime | u64 | if `FLAG_PRESERVE` and **not** crypt; under crypt, inside sealed_meta |
+The streams do this in parallel. It takes one and a half round trips.
 
-**Sealed meta** (`FLAG_CRYPT`): plaintext concatenation of optional blake3 (32) then optional mode+mtime (4+8). Sealed with ChaCha20-Poly1305 using AEAD key, nonce `stream_id=0 ‖ counter=u64::MAX`, and the same **frame AAD** as payload (below). Empty plaintext still produces a tag-only ciphertext (uniform wire).
+| Step | From | Bytes |
+|------|------|-------|
+| hello | dialer | `"BBX3"`, `flags u32`, `streams u32`, `id u32`, `session [32]`, `nonce [32]` |
+| reply | accepter | `"BBX3"`, `session [32]`, `nonce [32]`, `proof [32]` |
+| proof | dialer | `proof [32]` |
 
-Payload covers only `[resume_from, size)`. **Resume always sends the full control header**; only the payload range is shortened.
+- `flags`: bit 0 = encrypted, bit 1 = the dialer is the source. Flags and stream count must equal
+  the accepter's own settings.
+- `session` is random and the same on all streams of a session. `nonce` is random per stream.
+- With *T* = hello followed by the reply without its proof:
+  - accepter proof = `BLAKE3-keyed(derive_key("bbx 3 handshake accepter proof", PSK), T)`
+  - dialer proof = `BLAKE3-keyed(derive_key("bbx 3 handshake dialer proof", PSK), T)`
+- Traffic keys are made the same way, one per stream and direction, with the contexts
+  `"bbx 3 traffic dialer to accepter"` and `"bbx 3 traffic accepter to dialer"`.
 
-**Resume:** `FLAG_RESUME` requires `FLAG_BLAKE3`. Sink refuses resume without BLAKE3. Local bytes past `resume_from` are truncated before receive. Prefix content is not re-hashed alone; a post-transfer BLAKE3 failure after resume means the local partial is untrusted — delete the destination and retry a full transfer (do not loop `-A` on a corrupt prefix).
+The accepter drops a connection that fails, comes from another dialer session, or repeats a stream
+id, and keeps waiting. At most 128 handshakes run at once; when more arrive, the oldest is dropped.
 
-**Fresh sink write:** the sink writes a temporary file beside the destination (same directory), verifies integrity, then renames over the final path. A failed fresh transfer does not truncate/delete a pre-existing destination.
+## 4. Records
 
-**Recursive pull paths:** remote listing uses GNU `find -printf '%s\0%p\0'` (NUL-separated size and path). If the remote find has no `-printf`, listing falls back to `find -print0` and each file uses one stream. Local dest rejects symlink path components so a remote path cannot escape through a local symlink.
-
-## Payload
-
-### Cleartext (`FLAG_CRYPT` clear)
-
-Raw range bytes (no framing). **Policy:** non-loopback cleartext is refused unless `BBX_ALLOW_CLEAR=1`.
-
-### Encrypted (`FLAG_CRYPT` set)
-
-Session **PSK** is 32 bytes, shared **out of band** (SSH agent banner or `-k` / `BBX_KEY`).
-
-**AEAD key** = `BLAKE3 keyed_hash(PSK, salt)` (fresh salt every transfer).
-
-Each stream encrypts independently with **ChaCha20-Poly1305**:
-
-- Nonce (12 bytes) = `stream_id` (u32 LE) ‖ `counter` (u64 LE), counter from 0 per stream (payload); control sealed_meta uses counter `u64::MAX`.
-- **AAD** (bound into every payload tag and sealed_meta):  
-  `flags_le ‖ size_le ‖ streams_le ‖ resume_from_le ‖ salt` (4+8+4+8+32).
-- Frames: `u32 LE ciphertext_len` ‖ ciphertext (includes 16-byte tag).
-- Max plaintext per frame: 65536 bytes.
-
-**Wire note:** both ends must match this encrypt framing (SID MAC + salt + sealed meta + AAD). Cleartext framing is unchanged aside from cleartext policy.
-
-## Integrity
-
-`FLAG_BLAKE3`: source hashes file before send; sink re-hashes after write; must match.
-
-Sink local `-c` with peer omitting `FLAG_BLAKE3` is an error. Peer `FLAG_BLAKE3` with local `-C` still verifies (warn).
-
-## SSH agent banner
-
-Listener prints on stdout:
+After the handshake each direction is a sequence of records:
 
 ```
-PORT <u16>
-KEY <64 hex chars>    # only if encrypting
-RESUME <u64>          # only if sink -A (existing dest length)
+len u32 | type u8 | body
 ```
 
-| Mode | Data plane |
-|------|------------|
-| push | remote sink listens; local source connects |
-| push `-z` | local source listens; remote sink dials advertise IP |
-| pull | local sink listens; remote source dials |
-| pull `-z` | remote source listens; local sink connects |
+- `len` counts everything after itself. A body has at most 65600 bytes (64 KiB + 64).
+- **Encrypted:** `type` and `body` are sealed with ChaCha20-Poly1305. The 16-byte tag follows the
+  body and is included in `len`. The nonce is 4 zero bytes and a `u64` counter that starts at 0
+  and grows by 1 per record. The 4 `len` bytes are the associated data.
+- **Cleartext:** no tag. The handshake is authenticated, the records are not.
 
-### Listen port range (firewall)
+A changed, repeated, reordered or removed record fails authentication and ends the session. A
+connection that closes before `BYE` is an error, so a cut-off stream is never taken for a complete one.
 
-`-Z LO-HI` or env `BBX_PORT_RANGE=LO-HI`: when the listen address uses port **0**, bind the first free port in the inclusive range instead of the OS ephemeral pool. Explicit ports in `-l host:PORT` are unchanged.
+## 5. Messages
 
-### Advertise IP (reverse / pull listen)
+| Type | Name | From | Body |
+|------|------|------|------|
+| 1 | LIST | source | `flags u8`, `bytes u64`, `links u64` |
+| 2 | FILE | source | `id u64`, `size u64`, `mode u32`, `mtime i64`, `mtime_nsec u32`, `path` |
+| 3 | DIR | source | `id u64`, `mode u32`, `path` |
+| 4 | SKIP | source | `kind u8` (0 = link or special file, 1 = could not be read), `n u32`, `path [n]`, `reason` |
+| 5 | FILES_END | source | `count u64` of ids used |
+| 6 | WANT | sink | `id u64`, `first u64`, `count u64`: chunks the sink does not have |
+| 7 | HAVE | sink | `id u64`, `first u64`, `count u64` (at most 1024): chunks the sink has some data for |
+| 8 | MATCH | sink | `id u64`, `chunk u64`: the sink's copy equals the hash |
+| 9 | DATA | source | `id u64`, `offset u64`, file bytes (at most 64 KiB) |
+| 10 | CHUNK_END | source | `id u64`, `chunk u64`, BLAKE3 hash (empty when hashing is off) |
+| 11 | FILE_END | source | `id u64`, `status u8` (0 = sent), `reason` |
+| 12 | FILE_DONE | sink | `id u64`, `status u8` (0 = written, 1 = already the same, 2 = failed), `reused u64`, `reason` |
+| 13 | BYE | both | empty |
+| 14 | ERROR | both | `retry u8` (1 = a connection problem), `reason` |
+| 15 | PING | both | empty |
+| 16 | HASH | source | `id u64`, `chunk u64`, BLAKE3 hash of the source's chunk |
 
-Peer dial address host part:
+LIST flags: bit 0 = folder, bit 1 = CHUNK_END carries hashes.
 
-1. `BBX_ADVERTISE` if set (validated host/IP; shell metacharacters rejected)  
-2. else local IP on the route toward the SSH peer host  
-3. else default-route UDP probe  
-4. else `127.0.0.1` (loopback — only useful for same-host tests; warns when remote is set)
+Paths are raw bytes, relative, separated by `/`, at most 4096 bytes. The path is empty when one file
+is copied, and in the DIR message for the copied folder itself. Modes are permission bits only. Reasons are UTF-8, and the receiver escapes control characters before printing them.
 
-### Bind / accept hardening
+## 6. Flow
 
-- `BBX_BIND` — host for ephemeral `cp` listeners (default `0.0.0.0`).
-- `BBX_PEER_ALLOW` — comma-separated peer IPs. Only the literal `any` allows every peer. An empty value is ignored. Any other non-empty value replaces the default, and a token that is not an IP is an error.
-- `BBX_PEER_DEFAULT=ssh` — allow only the client address in `SSH_CONNECTION`. Missing or non-IP values fail closed. A comma-separated IP list is also accepted. Empty is ignored.
-- `bbx cp` sends `BBX_PEER_DEFAULT=ssh` to a remote listener unless local `BBX_PEER_ALLOW=any`. A local IP list is not copied to the remote. When `bbx cp` listens locally and neither variable is set, it allows the resolved addresses of the remote host. If that name does not resolve, an encrypted transfer warns and allows any peer; cleartext fails before accept.
-- The accept handshake is unchanged: little-endian `u32` stream id, plus a 16-byte MAC when encrypting. A failed handshake is discarded. The handshake read times out after 5s. 32 rejected connections stop the listener. The overall accept deadline stays `BBX_IO_TIMEOUT_SECS`.
-- A rejected address is logged with `set BBX_PEER_ALLOW=any, or add <ip> to BBX_PEER_ALLOW`.
+1. The source lists everything, then sends LIST, SKIP, DIR and FILE messages and FILES_END on
+   stream 0. Ids count up from 0. At most 256 entries may be waiting for FILE_DONE.
+2. A chunk is 1 MiB; the last one of a file may be shorter. For each file the sink looks for a partial
+   copy (and for the existing destination with `-A`). It answers with WANT and HAVE messages that
+   cover every chunk exactly once, in order.
+3. The source queues wanted chunks. For chunks in a HAVE it sends a HASH. The sink compares, and answers
+   MATCH, or WANT for that one chunk. The sink never sends hashes of its own data: they would let a
+   hostile source guess the content of existing files. For the same reason an existing destination
+   is offered only in whole chunks, or when its size equals the source's.
+4. Any stream takes the next queued chunk: DATA records in order, then CHUNK_END. Records of other
+   types may appear between them on stream 0. Chunks of a file arrive in any order across streams.
+5. When every chunk is sent or matched, the source checks that the file did not change and sends
+   FILE_END.
+6. The sink finishes the file when all chunks are settled, and sends FILE_DONE.
+7. When every entry has its FILE_DONE, the source sends BYE on every stream. The sink then sets folder
+   modes, writes the folder to disk, and answers BYE. A folder copy without that BYE has not succeeded.
 
-## Threat model
+A file that fails (unreadable, changed, disk error, wrong hash) gets status 2 and the others go on. A
+protocol error or a lost connection ends the session, with an ERROR message when it can still be sent.
 
-- **SSH** authenticates agent start and can carry the session PSK (banner on the listener path, stdin after `--key-stdin` on the dial-out path).
-- **Data plane** with `-e`: payload AEAD; PSK+salt → unique key; SID MAC on accept; control blake3/preserve sealed; AAD binds header fields.
-- **Without `-e`**: cleartext TCP; **loopback only** by default (`BBX_ALLOW_CLEAR=1` for trusted non-loopback).
-- The session PSK reaches the remote via the banner `KEY` line (listener path) or one
-  64-hex line on the agent stdin after `--key-stdin` (dial-out path). The remote command
-  never contains `BBX_KEY=` or `-k`.
-- Salt travels clear on stream 0 (must, to derive). BLAKE3/mode/mtime are **not** clear under `-e` (sealed_meta).
+The sink is told nothing it has to believe: it refuses data it did not ask for, chunks sent twice,
+hashes it did not offer a chunk for, and a BYE before every file is done.
 
-## Liveness
+## 7. Files at the sink
 
-- Data sockets have a read/write timeout; connect and `accept()` are bounded too
-  (default 120s, override with `BBX_IO_TIMEOUT_SECS`). A stalled or dead peer fails
-  the transfer instead of hanging, and a failing stream aborts its siblings.
-- A stream handshake read times out after 5s and that connection is dropped. 32 such
-  rejections stop the listener. Otherwise the listener waits out `BBX_IO_TIMEOUT_SECS`.
-- `cp` pull and `cp` push `-z` poll the SSH child only when `accept()` times out with
-  nothing queued. If that child has exited, accepting stops and the error includes the
-  last rejection. Queued connections from a peer that already exited are still accepted.
-  Manual `sink` / `source` do not poll an SSH child.
-- SSH agent wait after transfer is bounded (`BBX_AGENT_WAIT_SECS`, default same as IO timeout);
-  timeout kills the local `ssh` child.
-- `-x RATE` throttles payload send/recv to about RATE bytes/sec (local only; not on the wire).
+- Data goes to `.<name>.bbx.partial` next to the destination (a hash replaces the end of a very long
+  name). It is opened without following links, must be a regular file with one name that belongs to
+  the user, and is locked so two copies cannot share it.
+- Every folder of a path is opened one by one without following links. `..`, `.`, empty parts and
+  absolute paths are refused.
+- Modes: with `--preserve`, which only the sink's user can set, the source's mode and time are applied.
+  Otherwise a replaced file keeps its mode, and a new one gets the source's mode reduced by the umask.
+  Set-id bits are never copied. Partial files, and folders that get their mode at the end, are private.
+- To finish: check, write to disk, set mode and time, and rename over the destination. New files up to
+  4 MiB in a folder are written to disk together before the final BYE. A file that replaces an
+  existing one is always written to disk before the rename.
+- After a failure the partial stays, and the old destination is untouched. The next run hashes the
+  partial and trusts only chunks the source confirms.
 
-## Versioning
+## 8. Timeouts
 
-Incompatible layouts → new magic (`BBX3`, …).
+| What | Limit |
+|------|-------|
+| Connect | 30 s |
+| Whole handshake of one stream | 20 s |
+| Waiting for all streams | `BBX_IO_TIMEOUT_SECS`, default 120 s. In `bbx cp` it starts when the first stream arrives, while the agent runs |
+| Silence on stream 0, or inside a record | `BBX_IO_TIMEOUT_SECS` |
+
+Both ends send PING on stream 0 at least every 2 s when it is quiet, so slow disks do not cause a timeout.
+
+## 9. Threat model
+
+**With encryption (default).** Someone who controls the network but does not have the key cannot read
+or change the data, replay a session, mix streams of two sessions, or cut a file short unnoticed.
+They can see sizes and timing, and can always break the connection.
+
+**With `-E`.** The key still decides who may connect. Someone on the path can read the data and can
+change it: BLAKE3 hashes without encryption find damage, not attacks. Cleartext is refused off
+loopback unless `BBX_ALLOW_CLEAR=1`.
+
+**The other end.** A peer with the key is not trusted with paths: a source cannot make the sink write
+outside the destination folder, choose modes, or learn what existing files contain, and a sink can
+only receive what the source listed. With `-A` or `--retry`, a source can find out whether an existing file equals
+one it already has.
+
+**Not covered.** A stolen key or a compromised machine, and an attacker who can write in the
+destination folder as the same user.
+
+## 10. Agent start
+
+`bbx cp` runs `bbx sink|source --proto 3 ...` on the remote, and passes on its own I/O timeout. bbx 1.x does not know `--proto` and stops,
+which `bbx cp` reports as an old version. A listener prints `PORT <n>` and `PROTO 3` on standard
+output, and `KEY <hex>` when it created the key itself.

@@ -1,105 +1,177 @@
 //! Subcommand entry points (sink/source/cp) and remote-spec parsing.
 
-use crate::{TREE_SINGLE_STREAM_MAX};
-use crate::cli::{parse_flags, parse_key, Flags, TransferOpts};
-use crate::cp::{cp_pull_forward, cp_pull_reverse, cp_push_forward, cp_push_reverse};
-use crate::crypto::env_key;
-use crate::engine::{run_sink_connect, run_sink_listen, run_source_connect, run_source_listen};
-use crate::ssh::remote_bin;
-use crate::tree::{cp_pull_tree, cp_push_tree};
+use crate::cli::{parse_flags, parse_key, Flags};
+use crate::cp::cp;
+use crate::dest::Dest;
+use crate::link::{Conn, Fail, Hello};
+use crate::net::{accept_streams, bind_listener, cleartext_allowed, dial_streams};
+use crate::progress::Report;
+use crate::sink::{run_sink, SinkOpts};
+use crate::source::{list, run_source, SourceOpts};
+use crate::util::hex;
+use crate::{Error, PROTO};
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
 
-pub fn cmd_sink(args: &[String]) -> Result<(), String> {
-    let f = parse_flags(args)?;
-    let key = resolve_agent_key(&f)?;
-    let out = f.output.ok_or("sink needs -o FILE")?;
-    let crypt = f.crypt || key.is_some();
-    match (&f.listen, &f.addr) {
-        (Some(l), None) => run_sink_listen(
-            l, f.port_range, &out, f.streams, f.wnd, f.check, crypt, key, f.resume, f.json,
-            f.progress, f.rate_limit,
-        ),
-        (None, Some(a)) => run_sink_connect(
-            a, &out, f.streams, f.wnd, f.check, f.progress, crypt, key, f.resume, f.json,
-            f.rate_limit,
-        ),
-        _ => Err("sink needs exactly one of -l ADDR or -a ADDR".into()),
+impl From<Fail> for Error {
+    fn from(f: Fail) -> Self {
+        Error(f.msg)
     }
 }
 
-pub fn cmd_source(args: &[String]) -> Result<(), String> {
-    let f = parse_flags(args)?;
-    let key = resolve_agent_key(&f)?;
-    let input = f.input.ok_or("source needs -i FILE")?;
-    let crypt = f.crypt || key.is_some();
-    let rf = f.resume_from;
-    match (&f.listen, &f.addr) {
-        (None, Some(a)) => run_source_connect(
-            a, &input, f.streams, f.wnd, f.progress, f.check, crypt, key, rf, f.json,
-            f.preserve, f.rate_limit,
-        ),
-        (Some(l), None) => run_source_listen(
-            l, f.port_range, &input, f.streams, f.wnd, f.progress, f.check, crypt, key, rf, f.json,
-            f.preserve, f.rate_limit,
-        ),
-        _ => Err("source needs exactly one of -a ADDR or -l ADDR".into()),
+impl From<String> for Error {
+    fn from(s: String) -> Self {
+        Error(s)
     }
 }
 
-pub fn cmd_cp(args: &[String]) -> Result<(), String> {
-    let f = parse_flags(args)?;
-    if f.key_stdin {
-        return Err("--key-stdin is only for sink and source".into());
-    }
-    if f.rest.len() != 2 {
-        return Err("cp needs SRC DEST".into());
-    }
-    let src = f.rest[0].as_str();
-    let dest = f.rest[1].as_str();
-    let check = if f.check_set { f.check } else { true };
-    let crypt = if f.crypt_set { f.crypt } else { true };
-    // Optional fixed session key: -k or BBX_KEY. If set on push-forward, overrides the
-    // peer KEY banner (must match remote or decrypt fails closed).
-    let fixed_key = f.key.or_else(env_key);
-    let bin = remote_bin();
-    let rev = f.reverse;
-    let recurse = f.recurse;
-    let pr = f.port_range;
-    let opts = TransferOpts {
-        streams: f.streams,
-        wnd: f.wnd,
-        progress: f.progress,
-        check,
-        crypt,
-        resume: f.resume,
+pub(crate) fn report(f: &Flags) -> Report {
+    Report {
+        agent: f.agent,
         json: f.json,
-        preserve: f.preserve,
-        rate: f.rate_limit,
-    };
+        every: f.progress,
+        tree: f.recurse,
+        crypt: f.crypt,
+    }
+}
 
-    match (is_remote_spec(src), is_remote_spec(dest)) {
-        (false, true) => {
-            let (remote, rpath) = split_host_path(dest)?;
-            if recurse {
-                cp_push_tree(&bin, remote, rpath, src, opts, rev, pr, fixed_key)
-            } else if rev {
-                cp_push_reverse(&bin, remote, rpath, src, opts, pr, fixed_key)
-            } else {
-                cp_push_forward(&bin, remote, rpath, src, opts, pr, fixed_key)
+pub(crate) fn sink_opts(f: &Flags, name: &str) -> SinkOpts {
+    SinkOpts {
+        check: f.check,
+        compare: f.compare,
+        fresh: f.fresh,
+        preserve: f.preserve,
+        verify: f.verify,
+        lock_wait: Duration::from_secs(f.lock_wait),
+        name: name.to_string(),
+        report: report(f),
+    }
+}
+
+pub(crate) fn source_opts(f: &Flags) -> SourceOpts {
+    SourceOpts { check: f.check, rate: f.rate, report: report(f) }
+}
+
+pub(crate) fn open_dest(path: &str, tree: bool) -> Result<Dest, String> {
+    if tree {
+        Dest::tree(Path::new(path))
+    } else {
+        Dest::one(Path::new(path))
+    }
+}
+
+/// Settings from `bbx cp`, and as many open files as the system allows.
+fn prepare(f: &Flags) {
+    // SAFETY: no other thread exists yet.
+    unsafe {
+        if f.io_timeout > 0 {
+            std::env::set_var("BBX_IO_TIMEOUT_SECS", f.io_timeout.to_string());
+        }
+        if f.allow_clear {
+            std::env::set_var("BBX_ALLOW_CLEAR", "1");
+        }
+    }
+    // SAFETY: plain out and in parameters. Failure leaves the old limit, which is enough.
+    unsafe {
+        let mut r: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
+            let want = r.rlim_max.min(8192);
+            if r.rlim_cur < want {
+                r.rlim_cur = want;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &r);
             }
+        }
+    }
+}
+
+/// Listen or dial as the flags say, and authenticate every stream.
+fn connect(f: &Flags, source: bool) -> Result<Vec<Conn>, Fail> {
+    let role = if source { "source" } else { "sink" };
+    let key = resolve_agent_key(f)?;
+    let hello =
+        |dialer_is_source| Hello { streams: f.streams, crypt: f.crypt, dialer_is_source };
+    match (&f.listen, &f.addr) {
+        (Some(l), None) => {
+            if !f.crypt {
+                cleartext_allowed(l)?;
+            }
+            let listener = bind_listener(l, f.port_range)?;
+            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            println!("PORT {port}\nPROTO {PROTO}");
+            let psk = key.unwrap_or_else(|| {
+                let k = crate::link::random32();
+                println!("KEY {}", hex(&k));
+                k
+            });
+            let _ = std::io::stdout().flush();
+            accept_streams(&listener, f.wnd, role, hello(!source), &psk, None)
+        }
+        (None, Some(a)) => {
+            if !f.crypt {
+                cleartext_allowed(a)?;
+            }
+            let psk = key.ok_or("a session key is needed: set BBX_KEY to the KEY line of the other end")?;
+            dial_streams(a, f.wnd, hello(source), &psk)
+        }
+        _ => Err(Fail::local(format!("{role} needs exactly one of -l ADDR or -a ADDR"))),
+    }
+}
+
+/// Once connected, the end that started this agent reports errors for both.
+fn quiet(f: &Flags, r: Result<(), Fail>) -> Result<(), Error> {
+    r.map_err(|e| if f.agent { Error(String::new()) } else { e.into() })
+}
+
+pub fn cmd_sink(args: &[String]) -> Result<(), Error> {
+    let f = parse_flags(args)?;
+    prepare(&f);
+    let out = f.output.clone().ok_or_else(|| "sink needs -o FILE".to_string())?;
+    let dest = open_dest(&out, f.recurse)?;
+    let conns = connect(&f, false)?;
+    quiet(&f, run_sink(conns, dest, sink_opts(&f, &out)))
+}
+
+pub fn cmd_source(args: &[String]) -> Result<(), Error> {
+    let f = parse_flags(args)?;
+    prepare(&f);
+    if f.preserve {
+        return Err("--preserve belongs to the sink, which decides about modes".to_string().into());
+    }
+    let input = f.input.clone().ok_or_else(|| "source needs -i FILE".to_string())?;
+    let listing = list(Path::new(&input), f.recurse)?;
+    let conns = connect(&f, true)?;
+    quiet(&f, run_source(conns, listing, source_opts(&f)))
+}
+
+pub fn cmd_cp(args: &[String]) -> Result<(), Error> {
+    let mut f = parse_flags(args)?;
+    prepare(&f);
+    if f.key_stdin || f.agent {
+        return Err("--key-stdin and --proto are only for sink and source".to_string().into());
+    }
+    let [src, dest] = f.rest.as_slice() else {
+        return Err("cp needs SRC DEST".to_string().into());
+    };
+    let (src, dest) = (src.clone(), dest.clone());
+    f.key = f.key.or_else(env_key);
+    match (is_remote_spec(&src), is_remote_spec(&dest)) {
+        (false, true) => {
+            let (remote, path) = split_host_path(&dest)?;
+            Ok(cp(&f, true, remote, path, &src)?)
         }
         (true, false) => {
-            let (remote, rpath) = split_host_path(src)?;
-            if recurse {
-                cp_pull_tree(&bin, remote, rpath, dest, opts, rev, pr, fixed_key)
-            } else if rev {
-                cp_pull_reverse(&bin, remote, rpath, dest, opts, pr, fixed_key)
-            } else {
-                cp_pull_forward(&bin, remote, rpath, dest, opts, pr, fixed_key)
-            }
+            let (remote, path) = split_host_path(&src)?;
+            Ok(cp(&f, false, remote, path, &dest)?)
         }
-        (false, false) => Err("cp needs one remote host:path side".into()),
-        (true, true) => Err("remote→remote not supported".into()),
+        (false, false) => Err("cp needs one remote host:path side".to_string().into()),
+        (true, true) => Err("remote to remote is not supported".to_string().into()),
     }
+}
+
+/// Session key from the `BBX_KEY` environment variable, if present and valid.
+fn env_key() -> Option<[u8; 32]> {
+    parse_key(&std::env::var("BBX_KEY").ok()?).ok()
 }
 
 pub fn is_remote_spec(s: &str) -> bool {
@@ -162,7 +234,7 @@ fn read_key_stdin() -> Result<[u8; 32], String> {
     let fd = libc::STDIN_FILENO;
     let mut buf = [0u8; 65];
     let mut n = 0usize;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while n < buf.len() && !buf[..n].contains(&b'\n') {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
@@ -210,20 +282,4 @@ fn read_key_stdin() -> Result<[u8; 32], String> {
         .ok_or("key-stdin: expected one hex line")?;
     let line = std::str::from_utf8(&buf[..end]).map_err(|_| "key-stdin: expected one hex line")?;
     parse_key(line.trim_end_matches('\r')).map_err(|e| format!("key-stdin: {e}"))
-}
-
-/// Cap streams for small files (tree mode stability). Same rule for push and pull.
-pub(crate) fn streams_for_len(len: u64, streams: usize) -> usize {
-    if len <= TREE_SINGLE_STREAM_MAX && streams > 1 {
-        1
-    } else {
-        streams
-    }
-}
-
-pub(crate) fn streams_for_file(path: &str, streams: usize) -> usize {
-    match std::fs::metadata(path).map(|m| m.len()) {
-        Ok(n) => streams_for_len(n, streams),
-        Err(_) => streams,
-    }
 }
