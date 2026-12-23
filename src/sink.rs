@@ -245,7 +245,7 @@ impl Sink {
             }
             if ticked.elapsed() >= Duration::from_millis(250) {
                 ticked = Instant::now();
-                self.p.tick();
+                self.p.tick(0);
                 self.link.check_sockets();
             }
             let r = match self.out.pop(POLL) {

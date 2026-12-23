@@ -47,6 +47,13 @@ pub(crate) fn remote_bin() -> String {
 
 /// ssh uses 255 for its own failures, such as a lost connection.
 fn exit_fail(role: &str, st: std::process::ExitStatus) -> Fail {
+    // The remote shell uses these when it cannot run the program.
+    if matches!(st.code(), Some(126 | 127)) {
+        let bin = remote_bin();
+        return Fail::local(format!(
+            "cannot run '{bin}' on the remote host; set BBX_REMOTE to the full path of bbx there"
+        ));
+    }
     let msg = format!("{role} exited: {st}");
     if st.code() == Some(255) {
         Fail::net(msg)
@@ -365,7 +372,7 @@ fn banner_fail(agent: &mut SshAgent, msg: String) -> Fail {
     let _ = agent.child.wait();
     match gone {
         _ if old => Fail::local(OLD_AGENT_MSG),
-        Some(st) => exit_fail(&msg, st),
+        Some(st) => exit_fail("remote bbx", st),
         None => Fail::local(msg),
     }
 }

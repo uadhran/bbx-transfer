@@ -353,7 +353,7 @@ impl Source {
                 }
                 let _ = self.cv.wait_timeout(g, POLL);
             }
-            self.p.tick();
+            self.p.tick(self.link.unconfirmed());
             if !self.lock().closing {
                 self.link.check_sockets();
             }

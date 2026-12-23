@@ -22,6 +22,7 @@ pub(crate) struct Progress {
     total: AtomicU64,
     pub(crate) sent: AtomicU64,
     pub(crate) reused: AtomicU64,
+    shown: AtomicU64,
     pub(crate) files_ok: AtomicU64,
     pub(crate) files_failed: AtomicU64,
     bar: Mutex<(Option<ProgressBar>, Instant)>,
@@ -49,6 +50,7 @@ impl Progress {
             total: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             reused: AtomicU64::new(0),
+            shown: AtomicU64::new(0),
             files_ok: AtomicU64::new(0),
             files_failed: AtomicU64::new(0),
             bar: Mutex::new((None, Instant::now())),
@@ -76,13 +78,16 @@ impl Progress {
         self.sent.load(Ordering::Relaxed) + self.reused.load(Ordering::Relaxed)
     }
 
-    /// Called every few hundred milliseconds by one session thread.
-    pub(crate) fn tick(&self) {
+    /// Called every few hundred milliseconds by one session thread. `queued` bytes were
+    /// counted as sent but have not arrived yet.
+    pub(crate) fn tick(&self, queued: u64) {
         if self.r.agent || self.r.every == 0 {
             return;
         }
         let mut b = self.bar.lock().unwrap_or_else(|p| p.into_inner());
-        let n = self.done_bytes();
+        let n = self.done_bytes().saturating_sub(queued);
+        // The queue also holds headers, so never step back.
+        let n = self.shown.fetch_max(n, Ordering::Relaxed).max(n);
         if let Some(pb) = &b.0 {
             pb.set_position(n);
         } else if self.r.json && b.1.elapsed() >= Duration::from_secs(self.r.every) {
@@ -95,7 +100,9 @@ impl Progress {
         let total = self.total.load(Ordering::Relaxed);
         println!(
             r#"{{"event":"progress","bytes":{n},"total":{total},"rate_mbps":{:.3}}}"#,
-            self.rate()
+            n.saturating_sub(self.reused.load(Ordering::Relaxed)) as f64
+                / self.secs()
+                / (1024.0 * 1024.0)
         );
     }
 

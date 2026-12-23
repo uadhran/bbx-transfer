@@ -759,3 +759,30 @@ fn shutdown_relay_detaches_when_the_thread_blocks() {
     stop.store(true, Ordering::Relaxed);
     assert!(relay.is_none() && t.elapsed() < Duration::from_secs(1));
 }
+
+/// Data that waits in the send buffer has not arrived, so progress must not count it.
+#[test]
+fn unconfirmed_counts_what_the_peer_has_not_taken() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut a = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (mut b, _) = l.accept().unwrap();
+    a.set_nonblocking(true).unwrap();
+    let block = [7u8; 64 * 1024];
+    let mut n = 0u64;
+    while let Ok(k) = a.write(&block) {
+        n += k as u64;
+    }
+    let q = crate::net::unconfirmed(&a);
+    assert!(q > 0 && q <= n, "{q} of {n}");
+    let mut left = n as usize;
+    let mut buf = vec![0u8; 64 * 1024];
+    while left > 0 {
+        left -= b.read(&mut buf).unwrap();
+    }
+    let t = Instant::now();
+    while crate::net::unconfirmed(&a) > 0 {
+        assert!(t.elapsed() < Duration::from_secs(5), "the queue never emptied");
+        thread::sleep(Duration::from_millis(5));
+    }
+}

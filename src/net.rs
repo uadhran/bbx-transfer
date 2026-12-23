@@ -593,6 +593,15 @@ fn hung_up(s: &TcpStream) -> bool {
     n > 0 && p.revents & (GONE | libc::POLLHUP | libc::POLLERR) != 0
 }
 
+/// Bytes written to `s` that the peer has not confirmed yet.
+pub(crate) fn unconfirmed(s: &TcpStream) -> u64 {
+    use std::os::unix::io::AsRawFd;
+    let mut n: libc::c_int = 0;
+    // SAFETY: a valid fd, and TIOCOUTQ writes one c_int.
+    let r = unsafe { libc::ioctl(s.as_raw_fd(), libc::TIOCOUTQ, &mut n) };
+    if r == 0 { n.max(0) as u64 } else { 0 }
+}
+
 /// Buffers, and limits so the kernel reports a dead connection even when we only wait.
 pub(crate) fn tune(s: &TcpStream, wnd: usize) {
     use std::os::unix::io::AsRawFd;

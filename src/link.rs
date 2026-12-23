@@ -248,6 +248,11 @@ pub(crate) struct Link {
 }
 
 impl Link {
+    /// Bytes this side wrote that are still on their way.
+    pub(crate) fn unconfirmed(&self) -> u64 {
+        self.socks.iter().map(crate::net::unconfirmed).sum()
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }

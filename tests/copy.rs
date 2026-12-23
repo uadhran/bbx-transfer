@@ -156,6 +156,15 @@ fn cp_reports_remote_problems_once_and_clearly() {
         };
         let o = run(cp(&old).args([a, b]));
         assert!(err(&o).contains("remote bbx is 1.x"), "{}", err(&o));
+
+        // The remote program is not where we look for it.
+        let (a, b) = if push {
+            (d.path("in").display().to_string(), remote(&d.path("out")))
+        } else {
+            (remote(&d.path("in")), d.path("out").display().to_string())
+        };
+        let o = run(cp(&bin).env("BBX_REMOTE", "/no/such/bbx").args([a, b]));
+        assert!(!o.status.success() && err(&o).contains("set BBX_REMOTE"), "{}", err(&o));
     }
 }
 
